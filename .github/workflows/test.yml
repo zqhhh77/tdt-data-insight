@@ -1,0 +1,26 @@
+name: Tests
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test-only-password
+          MYSQL_ROOT_HOST: '%'
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -ptest-only-password"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+    env:
+      TDT_TEST_MYSQL_ADMIN_URL: mysql+pymysql://root:test-only-password@127.0.0.1:3306/mysql
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.12.3'
+      - run: uv sync --locked
+      - run: uv run --locked ruff check server tests
+      - run: uv run --locked ruff format --check server tests
+      - run: uv run --locked pytest -q

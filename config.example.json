@@ -1,0 +1,13 @@
+{
+  "policy_version": "1",
+  "tables": {
+    "business_a": {"orders_readonly": ["id", "customer_id", "amount", "created_at", "status"]},
+    "business_b": {"customers_readonly": ["id", "name"]}
+  },
+  "table_families": {
+    "tracking": {"track_list": "*"}
+  },
+  "download": false,
+  "model_data_allowed": false,
+  "context": "所有宿主用户共用的数据查询范围。由管理员填写指标口径、关联基数、金额单位与业务时区；本字段会发送给模型。"
+}

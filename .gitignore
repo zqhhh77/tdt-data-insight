@@ -1,0 +1,12 @@
+.venv/
+.venv-*/
+.playwright-mcp/
+pytest-cache-files-*/
+.uv-cache/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.env
+config.local.json
+var/
+*.pyc

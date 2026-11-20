@@ -1,0 +1,491 @@
+import decimal
+import json
+import re
+import time
+import unicodedata
+from datetime import datetime
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+
+from ..agent.session import assistant_message, conversation_checkpoint
+from ..config import DEFAULT_TIME_ZONE, DISPLAY_TIME_FORMAT, ROOT, Failure
+from ..contracts import Block
+from ..tasks.store import dumps, uid
+from .chart_assets import CHART_LICENSE, CHART_SCRIPTS, FILTER_SCRIPT, REPORT_CSP
+from .page import page_parts
+from .refresh import refresh_options, report_datasets
+
+ENV = Environment(loader=FileSystemLoader(ROOT / "report-templates"), autoescape=select_autoescape())
+SUMMARY_LIMIT = 100
+CHINESE_LABEL = re.compile(r"[\u3400-\u9fff]")
+NUMERIC_COLUMNS = {"decimal", "float", "integer"}
+WIDTH_COLUMNS = {"full": 12, "half": 6, "third": 4, "two-thirds": 8, "quarter": 3}
+ENV.policies["json.dumps_kwargs"] = {"ensure_ascii": False, "allow_nan": False}
+
+
+def validate_summary(value, *, truncate=False):
+    if value is None:
+        return None
+    if not isinstance(value, str) or "<" in value or ">" in value:
+        raise Failure("报表概述格式不合法")
+    if re.search(r"[A-Za-z]", value):
+        if truncate:
+            return None
+        raise Failure("请用中文概述查询结果和建议 避免英文库表名或字段名")
+    value = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", value)
+    value = re.sub(r"(?<!\d)[-−－](?=\d)", "负", value)
+    value = re.sub(r"(负?)(\d+(?:[.．]\d+)?)\s*[%％]", r"\1百分之\2", value)
+    value = re.sub(r"(?<=\d)[.．](?=\d)", "点", value)
+    value = "".join(" " if unicodedata.category(char).startswith("P") else char for char in value)
+    value = " ".join(value.split())
+    if truncate:
+        return value[:SUMMARY_LIMIT].rstrip() or None
+    if not value or len(value) > SUMMARY_LIMIT:
+        raise Failure("报表概述须为 1 至 100 个字符的纯文本")
+    return value
+
+
+def column_labels(columns, labels=None, *, require_chinese=False):
+    labels = labels or {}
+    unknown = labels.keys() - columns.keys()
+    if unknown:
+        raise Failure("展示名称包含当前组件未引用的数据字段：" + "、".join(sorted(unknown)))
+    result = {}
+    missing = []
+    for index, column in enumerate(columns, 1):
+        label = labels.get(column, column).strip()
+        if CHINESE_LABEL.search(label) and not re.search(r"[A-Za-z<>]", label) and len(label) <= 40:
+            result[column] = label
+        elif column in labels or require_chinese:
+            missing.append(column)
+        else:
+            result[column] = f"字段{index}"
+    if missing:
+        raise Failure("请在 columnLabels 为这些字段提供不超过 40 字的中文展示名称：" + "、".join(missing))
+    return result
+
+
+def refresh_summary(previous, original, refreshed, *, definition=None):
+    previous = validate_summary(previous, truncate=True)
+    if previous and all(
+        all(original[key][field] == data[field] for field in ("columns", "rows", "truncated", "parameters"))
+        for key, data in refreshed.items()
+    ):
+        return previous
+    if not any(data["rows"] for data in refreshed.values()):
+        return "当前查询暂无结果 建议核对筛选条件和数据覆盖范围"
+    if any(data["truncated"] for data in refreshed.values()):
+        return "当前结果达到显示上限 建议缩小查询范围或先分组汇总"
+    if definition:
+        facts = []
+        summary = None
+        for block in definition["blocks"]:
+            if block["kind"] != "metric":
+                continue
+            data = refreshed[block.get("datasetId") or definition["dataset"]["datasetId"]]
+            field = block["y"]
+            label = block.get("title") or definition.get("columnLabels", {}).get(field, field)
+            if len(data["rows"]) != 1 or data["rows"][0].get(field) is None:
+                continue
+            fact = f"{label}{decimal_text(data['rows'][0][field])}{block.get('unit') or ''}"
+            if fact in facts:
+                continue
+            try:
+                candidate = validate_summary("当前筛选范围内 " + " ".join([*facts, fact]))
+            except Failure:
+                continue
+            facts.append(fact)
+            summary = candidate
+        if summary:
+            return summary
+    if len(refreshed) == 1:
+        data = next(iter(refreshed.values()))
+        return f"当前查询返回{data['returnedRows']}行 建议按主要维度对比历史结果"
+    return f"当前已更新{len(refreshed)}组查询结果 建议按主要指标对比历史结果"
+
+
+def report_number(value):
+    number = decimal.Decimal(str(value))
+    if not number.is_finite() or abs(number.as_tuple().exponent) > 400 or abs(number.adjusted()) > 400:
+        raise ValueError
+    return number
+
+
+def decimal_text(value):
+    try:
+        return format(report_number(value), "f")
+    except (decimal.InvalidOperation, ValueError):
+        raise Failure("报表数值格式不合法") from None
+
+
+def chart_value(value):
+    try:
+        return report_number(value)
+    except (ValueError, decimal.InvalidOperation, TypeError, OverflowError):
+        raise Failure("图表数值字段包含非数值或空值，请选择表格") from None
+
+def chart_numbers(numbers):
+    # Keep extreme decimals in ECharts' usable axis range. Tooltips retain the original precision.
+    exponent = max((value.adjusted() for value in numbers if value), default=0)
+    scale = exponent if exponent > 100 or exponent < -10 else 0
+    return [float(value.scaleb(-scale)) for value in numbers], (f" ×10^{scale}" if scale else "")
+
+
+def chart(dataset, block, labels):
+    rows = dataset["rows"]
+    if not rows:
+        return None
+    kind = block.kind
+    fields = [block.x, block.y] + ([block.z] if kind in ("bubble", "heatmap") else [])
+    numeric = {block.z} if kind == "heatmap" else {block.y}
+    if kind in ("scatter", "bubble"):
+        numeric.update(fields)
+    values, suffix, text = {}, {}, {}
+    for field in fields:
+        raw = [row[field] for row in rows]
+        if field in numeric:
+            numbers = [chart_value(value) for value in raw]
+            values[field], suffix[field] = chart_numbers(numbers)
+            text[field] = [format(number, "f") for number in numbers]
+        else:
+            text[field] = [
+                decimal_text(value) if value is not None and dataset["columns"][field] in NUMERIC_COLUMNS
+                else "—" if value is None else str(value) for value in raw
+            ]
+    items = [
+        {"detail": "\n".join(f"{labels[field]}：{text[field][i]}" for field in fields)}
+        for i in range(len(rows))
+    ]
+    series = {"type": kind, "name": labels[block.y], "data": items}
+    option = {
+        "series": [series], "animationDuration": 360, "backgroundColor": "transparent", "aria": {"enabled": True},
+        "color": ["#65cec3", "#88abf7", "#e7b76e", "#b69cdd", "#83bd9c", "#df99a8"],
+        "textStyle": {"fontFamily": 'system-ui, "Microsoft YaHei", sans-serif', "color": "#b9cbd9"},
+    }
+    x, y, z = block.x, block.y, block.z
+    if kind in ("pie", "donut"):
+        amounts = [chart_value(row[y]) for row in rows]
+        if dataset["truncated"] or any(value < 0 for value in amounts):
+            raise Failure("占比图需要完整的非负分类数据 请先按类别汇总")
+        if len(set(text[x])) != len(rows):
+            raise Failure("占比图需要不同类别 请按类别汇总")
+        with decimal.localcontext() as context:
+            context.prec = 810
+            total = sum(amounts)
+            for i, item in enumerate(items):
+                share = f"{amounts[i] / total:.1%}" if total else "—"
+                item.update(name=text[x][i], value=values[y][i])
+                item["detail"] += f"\n占比：{share}"
+        option["title"] = {"text": f"合计 {total:f}{block.unit or ''}" if total else "分类合计为零",
+                           "left": "center", "textStyle": {"fontSize": 14}}
+        option["legend"] = {"type": "scroll", "bottom": 0}
+        series.update(type="pie", radius=["42%" if kind == "donut" else 0, "64%"],
+                      stillShowZeroSum=False, label={"show": bool(total), "formatter": "{b} {d}%"})
+        return option
+
+    def axis(field, category=False):
+        if category:
+            return {"type": "category", "data": text[field]}
+        result = {"type": "value", "name": labels[field] + suffix[field], "nameLocation": "middle", "nameGap": 34,
+                  "splitLine": {"lineStyle": {"color": "#304154", "type": "dashed"}}}
+        if dataset["columns"][field] == "integer" and not suffix[field]:
+            result["minInterval"] = 1
+        return result
+
+    option["grid"] = {"left": 55, "right": 22, "top": 24, "bottom": 48}
+    if kind == "heatmap":
+        xs, ys = list(dict.fromkeys(text[x])), list(dict.fromkeys(text[y]))
+        pairs = list(zip(text[x], text[y]))
+        if len(set(pairs)) != len(rows):
+            raise Failure("热力图的横纵类别组合必须唯一 请先按两个维度汇总")
+        option.update(xAxis={"type": "category", "data": xs}, yAxis={"type": "category", "data": ys},
+                      visualMap={"min": min(values[z]), "max": max(values[z]), "show": False, "dimension": 2})
+        for i, (a, b) in enumerate(pairs):
+            items[i]["value"] = [xs.index(a), ys.index(b), values[z][i]]
+    elif kind in ("scatter", "bubble"):
+        option.update(xAxis=axis(x), yAxis=axis(y))
+        series["type"] = "scatter"
+        if kind == "bubble" and any(chart_value(row[z]) < 0 for row in rows):
+            raise Failure("气泡大小需要使用非负数值")
+        largest = (max(values[z]) or 1) if kind == "bubble" else 1
+        for i, item in enumerate(items):
+            item["value"] = [values[x][i], values[y][i]]
+            if kind == "bubble":
+                item["symbolSize"] = 6 + 28 * (values[z][i] / largest) ** 0.5
+    else:
+        category_axis, value_axis = axis(x, category=True), axis(y)
+        horizontal = kind == "horizontalBar"
+        if horizontal:
+            category_axis.update(inverse=True, axisLabel={"overflow": "truncate", "width": 85})
+            option["grid"].update(left=96, right=42)
+        option.update(xAxis=value_axis if horizontal else category_axis, yAxis=category_axis if horizontal else value_axis)
+        series["type"] = "line" if kind in ("line", "area") else "bar"
+        if kind == "area":
+            series["areaStyle"] = {"opacity": 0.16}
+        if series["type"] == "bar":
+            series.update(barMaxWidth=28, itemStyle={"borderRadius": [0, 4, 4, 0] if horizontal else [4, 4, 0, 0]})
+            if len(rows) <= 10 and not suffix[y] and max(map(len, text[y])) <= 6:
+                series["label"] = {"show": True, "position": "right" if horizontal else "top", "color": "#e1edf4"}
+        for i, item in enumerate(items):
+            item["value"] = values[y][i]
+        if block.seriesField:
+            categories = list(dict.fromkeys(text[x]))
+            positions = {name: i for i, name in enumerate(categories)}
+            category_axis["data"] = categories
+            grouped = {}
+            for row, category, item in zip(rows, text[x], items):
+                label = row[block.seriesField]
+                label = "—" if label is None else str(label)
+                points = grouped.setdefault(label, {})
+                index = positions[category]
+                if index in points:
+                    raise Failure("同一横轴类别和系列有多条数据，请按两者汇总后再比较")
+                item["detail"] = f"{labels[block.seriesField]}：{label}\n" + item["detail"]
+                item["value"] = [item["value"], index] if horizontal else [index, item["value"]]
+                points[index] = item
+            option["series"] = []
+            for label, points in grouped.items():
+                data = []
+                previous = None
+                for index in sorted(points):
+                    if series["type"] == "line" and previous is not None and index > previous + 1:
+                        data.append([previous + 1, None])
+                    data.append(points[index])
+                    previous = index
+                option["series"].append(dict(series, name=label, data=data, emphasis={"focus": "series"}))
+            option["legend"] = {"type": "scroll", "top": 0}
+            option["grid"]["top"] = 52
+        if len(category_axis["data"]) > 24:
+            dimension = "yAxisIndex" if horizontal else "xAxisIndex"
+            option["dataZoom"] = [{"type": "slider", dimension: 0, "filterMode": "none",
+                                   **({"right": 2, "width": 14} if horizontal else {"bottom": 3, "height": 19})}]
+            if not horizontal:
+                option["grid"]["bottom"] = 66
+    return option
+
+
+def render(
+    dataset, blocks, report_id, version, summary=None, labels=None, datasets=None, *, time_zone=DEFAULT_TIME_ZONE,
+    date_format="original", filter_options=None, page=None,
+):
+    summary = validate_summary(summary)
+    parsed = [Block.model_validate(block) for block in blocks]
+    if not parsed:
+        raise Failure("请至少选择一个报表组件")
+    datasets = {dataset.get("datasetId"): dataset, **(datasets or {})}
+    if date_format != "original":
+        pattern = {"YYYY-MM-DD": "%Y-%m-%d", "YYYY/MM/DD": "%Y/%m/%d", "YYYY年MM月DD日": "%Y年%m月%d日"}[date_format]
+        for key, data in datasets.items():
+            temporal = {col for col, kind in data["columns"].items() if kind in ("date", "datetime")}
+            if temporal:
+                rows = []
+                for row in data["rows"]:
+                    displayed = dict(row)
+                    for col in temporal:
+                        if row[col] is not None:
+                            value = datetime.fromisoformat(row[col])
+                            displayed[col] = value.strftime(pattern)
+                            if data["columns"][col] == "datetime":
+                                displayed[col] += " " + value.time().isoformat()
+                    rows.append(displayed)
+                datasets[key] = dict(data, rows=rows)
+    fields = {column: type_name for data in datasets.values() for column, type_name in data["columns"].items()}
+    display_names = column_labels(fields, labels)
+    numeric_columns = {
+        key: {column for column, type_name in data["columns"].items() if type_name in NUMERIC_COLUMNS}
+        for key, data in datasets.items()
+    }
+    visuals = []
+    for block in parsed:
+        key = block.datasetId if block.datasetId is not None else dataset.get("datasetId")
+        data = datasets.get(key)
+        if data is None:
+            raise Failure("组件引用了不存在的数据集")
+        if block.seriesField is not None and (block.kind not in ("bar", "horizontalBar", "line", "area")
+                                              or block.seriesField not in data["columns"]
+                                              or block.seriesField in (block.x, block.y)):
+            raise Failure("系列字段需引用柱状图或趋势图中独立于横纵轴的分类字段")
+        if block.columns is not None and (block.kind != "table" or len(set(block.columns)) != len(block.columns)
+                                          or set(block.columns) - data["columns"].keys()):
+            raise Failure("明细展示列须为该表中互不重复的字段")
+        if block.title and (not CHINESE_LABEL.search(block.title) or re.search(r"[A-Za-z<>]", block.title)):
+            raise Failure("组件标题须使用中文")
+        if block.kind != "table" and (
+            block.y not in data["columns"] or block.kind != "metric" and block.x not in data["columns"]
+        ):
+            raise Failure("报表引用了不存在的字段")
+        if block.kind in ("bubble", "heatmap") and block.z not in data["columns"]:
+            raise Failure("气泡图或热力图需要指定对应的数值字段")
+        if block.kind == "metric" and (data["truncated"] or len(data["rows"]) > 1):
+            raise Failure("指标卡必须使用未截断的单行汇总结果")
+        metric = None
+        note = None
+        if block.noteField is not None and (block.kind != "metric" or block.noteField not in data["columns"]):
+            raise Failure("指标辅助字段必须引用本指标卡的数据字段")
+        if block.statusField is not None and (block.kind != "table" or block.statusField not in data["columns"]):
+            raise Failure("状态字段必须引用本明细表的数据字段")
+        if block.kind not in ("table", "heatmap"):
+            numeric_columns[key].add(block.y)
+        if block.kind in ("scatter", "bubble"):
+            numeric_columns[key].add(block.x)
+        if block.kind in ("bubble", "heatmap"):
+            numeric_columns[key].add(block.z)
+        if block.kind == "metric" and data["rows"]:
+            value = data["rows"][0][block.y]
+            try:
+                metric = decimal_text(value) if value is not None else None
+            except Failure:
+                raise Failure("指标卡必须使用数值字段") from None
+            if block.noteField is not None:
+                note = data["rows"][0][block.noteField]
+                if note is not None and block.noteField in numeric_columns[key]:
+                    note = decimal_text(note)
+        default_width = 3 if block.kind == "metric" else 12
+        columns = block.width if isinstance(block.width, int) else WIDTH_COLUMNS.get(block.width, default_width)
+        visuals.append(
+            {
+                "block": block,
+                "columns": columns,
+                "chart": chart(data, block, display_names) if block.kind not in ("metric", "table") else None,
+                "metric": metric,
+                "note": note,
+                "dataset": {"columns": block.columns or data["columns"], "rows": data["rows"]},
+                "numeric_columns": numeric_columns[key],
+            }
+        )
+    times = [datetime.fromisoformat(data["generatedAt"]) for data in datasets.values()]
+    generated_at = max(value if value.tzinfo else value.replace(tzinfo=time_zone) for value in times)
+    return ENV.get_template("report.html").render(
+        visuals=visuals,
+        parts=page_parts(page, len(visuals)),
+        scripts=CHART_SCRIPTS if any(visual["chart"] for visual in visuals)
+                else CHART_SCRIPTS[-1:] if any(block.kind == "table" for block in parsed) else (),
+        has_charts=any(visual["chart"] for visual in visuals),
+        filter_options=filter_options,
+        has_date_columns=any(kind in ("date", "datetime") for data in datasets.values() for kind in data["columns"].values()),
+        filter_script=FILTER_SCRIPT,
+        chart_license=CHART_LICENSE,
+        report_csp=REPORT_CSP,
+        report_id=report_id,
+        version=version,
+        summary=summary,
+        labels=display_names,
+        truncated=any(data["truncated"] for data in datasets.values()),
+        generated_at=generated_at.astimezone(time_zone).strftime(DISPLAY_TIME_FORMAT),
+        returned_rows=dataset["returnedRows"],
+        dataset_count=len(datasets),
+        decimal_text=decimal_text,
+    )
+
+
+class ReportService:
+    def __init__(self, store):
+        self.store = store
+
+    def publish(self, task_id, dataset, blocks, summary=None, *, conversation=None, labels=None, datasets=None,
+                date_format="original", time_range="fixed", filter_layout=None, controls_revision=False, page=None):
+        self.store.progress(task_id, "render")
+        with self.store.db() as db:
+            task, _ = self.store.guard(db, task_id)
+            payload = json.loads(task["payload"])
+            report_id = payload.get("reportId") or uid()
+            version = self.store.next_version(db, report_id)
+        summary = validate_summary(summary)
+        dataset = self.store.dataset_scripts(dataset)
+        if datasets:
+            datasets = {key: self.store.dataset_scripts(data) for key, data in datasets.items()}
+        output = dict(reportId=report_id, version=version)
+        agent_state = None
+        fields = {
+            column: kind for data in (dataset, *(datasets or {}).values()) for column, kind in data["columns"].items()
+        }
+        labels = column_labels(fields, labels)
+        definition = dict(dataset=dataset, blocks=blocks, summary=summary, columnLabels=labels)
+        if page is not None:
+            definition["page"] = page
+        if datasets:
+            definition["datasets"] = datasets
+        if date_format != "original":
+            definition["dateFormat"] = date_format
+        if filter_layout is not None:
+            definition["filterLayout"] = filter_layout
+        if time_range != "fixed":
+            definition["timeRange"] = time_range
+        options = refresh_options(definition)
+        if controls_revision:
+            widgets = {"input": "输入控件", "select": "下拉框", "searchSelect": "可搜索下拉框", "hidden": "已隐藏"}
+            groups = {group["datasetId"]: group for group in options["datasets"]}
+            names = [groups[c["datasetId"]]["labels"].get(c["parameter"], c["parameter"]) + widgets[c["widget"]]
+                     for c in options["controls"] if not (filter_layout["only"] and c["widget"] == "hidden")]
+            prefix = "筛选栏仅显示" if filter_layout["only"] else "筛选栏已更新："
+            if names:
+                reply = prefix + "、".join(names) + "。"
+            else:
+                reply = "筛选控件已全部隐藏。" if filter_layout["only"] else "已恢复默认筛选栏。"
+            # An older model-written summary may describe the superseded controls.
+            summary = definition["summary"] = refresh_summary(None, {}, report_datasets(definition), definition=definition)
+        else:
+            reply = f"已生成报表版本。{summary}" if summary else "已生成报表版本。"
+        if conversation is not None:
+            agent_state = conversation_checkpoint(conversation, reply)
+            output.update(sessionId=agent_state["session_id"], assistantMessage=assistant_message(agent_state, "report"))
+        sources = {}
+        report_data = report_datasets(definition)
+        for group in options["datasets"]:
+            for name in group["choiceParameters"]:
+                source = report_data[group["datasetId"]]["filterSources"][name]
+                key = json.dumps(source, sort_keys=True)
+                group.setdefault("choiceGroups", {})[name] = sources.setdefault(key, len(sources))
+        html = render(
+            dataset, blocks, report_id, version, summary, labels, datasets, time_zone=self.store.settings.time_zone,
+            date_format=date_format, filter_options=options, page=page,
+        )
+        if len(html.encode("utf-8")) > 8_000_000:
+            raise Failure("报表产物过大，请减少组件或数据范围")
+        self.store.progress(task_id, "publish")
+        html_path = f"{report_id}/v{version}-{task_id}.html"
+        self.store.write_report(html_path, html)
+        try:
+            with self.store.db(True) as db:
+                task, policy = self.store.guard(db, task_id)
+                if task["kind"] != "generate":
+                    current = self.store.report_record(db, report_id, task["owner"], policy)
+                    if (
+                        current["active_version"] != payload["baseVersion"]
+                        or self.store.next_version(db, report_id) != version
+                    ):
+                        raise Failure("报表已更新，请基于当前版本重试", 409)
+                if "sessionId" in payload:
+                    definition["sessionId"] = payload["sessionId"]
+                if task["kind"] == "refresh":
+                    base = self.store.version_record(db, report_id, payload["baseVersion"])
+                    agent_state = json.loads(base["definition"]).get("agentState")
+                if agent_state is not None:
+                    definition["agentState"] = agent_state
+                db.exec_driver_sql(
+                    "INSERT INTO versions(report_id,version,definition,html_path) VALUES(%s,%s,%s,%s)",
+                    (report_id, version, dumps(definition), html_path),
+                )
+                if task["kind"] == "generate":
+                    category_id = payload.get("categoryId") or self.store.legacy_category(db, task["owner"])
+                    db.exec_driver_sql(
+                        "INSERT INTO reports(id,owner,scope,active_version,updated,category_id) VALUES(%s,%s,%s,%s,%s,%s)",
+                        (report_id, task["owner"], task["scope"], version, time.time(), category_id),
+                    )
+                else:
+                    db.exec_driver_sql(
+                        "UPDATE reports SET active_version=%s,updated=%s WHERE id=%s", (version, time.time(), report_id)
+                    )
+                db.exec_driver_sql(
+                    "UPDATE tasks SET report_id=%s,version=%s WHERE id=%s", (report_id, version, task_id)
+                )
+                self.store.event(db, task_id, "completed", "completed", **output)
+        except Exception:
+            self.store.delete_report(html_path)
+            raise
+        return dict(
+            reportId=report_id,
+            version=version,
+            reportUrl=f"/reports/{report_id}?v={version}",
+            downloadUrl=f"/api/reports/{report_id}/download?v={version}",
+        )

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{{ report_csp }}">
+<title>数据报表</title>
+<style>
+:root{color-scheme:dark;--text:#e6edf5;--muted:#a1b2c4;--background:#0c1520;--surface:#121f2e;--border:#293b4d;--head:#192a3b;--accent:#74d8cd;--notice:#302819}
+*{box-sizing:border-box}
+body{font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;color:var(--text);background:var(--background);margin:0}
+main{width:100%;max-width:1600px;margin:auto;min-width:0;padding:clamp(12px,1.75vw,28px)}
+.blocks{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:clamp(10px,1.15vw,18px);align-items:stretch}
+section{min-width:0;background:var(--surface);padding:clamp(14px,1.5vw,22px);border:1px solid var(--border);border-radius:10px;grid-column:span var(--report-columns)}
+section.metric-card{background:linear-gradient(115deg,#172c39,var(--surface) 75%);border-top-color:#3f7276}
+h2{font-size:16px;line-height:1.4;letter-spacing:.02em;margin:0 0 14px;overflow-wrap:anywhere;font-weight:600}
+.metric-card h2{font-size:13px;color:#bed0dc;font-weight:500;margin-bottom:8px}
+.notice{padding:12px;background:var(--notice);color:#ffd071;border:1px solid #66502b;border-radius:6px;margin:0 0 10px}
+.empty-state{margin:0;padding:20px 0;color:var(--muted)}
+.summary{margin:0 0 16px;padding:2px 0 2px 12px;border-left:3px solid var(--accent);line-height:1.8;color:#d2e2ed;overflow-wrap:anywhere}.summary p{margin:0;max-width:100ch}
+table{width:100%;border-collapse:separate;border-spacing:0}
+td,th{padding:10px 12px;text-align:left;border-bottom:1px solid var(--border);min-width:5.5em;overflow-wrap:anywhere;font-size:13px}
+th{position:sticky;top:0;background:var(--head);color:#b4cadb;font-weight:500;white-space:nowrap}
+td.numeric,th.numeric{text-align:right;font-variant-numeric:tabular-nums}
+td.numeric{white-space:nowrap}
+tbody tr:hover{background:#142a40}
+.table{max-width:100%;max-height:min(65vh,38rem);overflow:auto;overscroll-behavior-x:contain}
+.metric{font-size:clamp(28px,3vw,42px);line-height:1.2;letter-spacing:-.035em;font-weight:650;color:#f4faf9;margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.unit,.chart-unit{font-size:12px;font-weight:400;color:var(--muted)}
+.chart-unit{margin:-5px 0 8px;text-align:right}
+.metric-note{margin:6px 0 0;color:var(--accent);font-size:12px;overflow-wrap:anywhere}
+.badge{display:inline-block;padding:2px 7px;border:1px solid #35506c;border-radius:5px;color:#acc2dc}
+.badge-normal{border-color:#235a51;color:#64dcc4;background:#112c2c}
+.badge-warning{border-color:#675026;color:#ffd071;background:#302819}
+.badge-danger{border-color:#713e4a;color:#ff9eae;background:#35202b}
+.chart{width:100%;height:clamp(245px,24vw,330px)}
+#report-filters{container-type:inline-size;margin:0 0 18px;border:1px solid #354a58;border-radius:14px;background:#142230;color:var(--text)}
+#report-filters header{display:flex;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid #2d404d;background:#172937;border-radius:14px 14px 0 0}
+#report-filters h2{display:flex;align-items:center;gap:9px;font-size:15px;line-height:22px;margin:0;letter-spacing:.02em}
+.filter-icon{width:18px;height:16px;display:inline-block;background:radial-gradient(circle at 5px 4px,var(--accent) 2.6px,transparent 3px),radial-gradient(circle at 13px 12px,var(--accent) 2.6px,transparent 3px),linear-gradient(var(--accent),var(--accent)) 0 3px/18px 2px,linear-gradient(var(--accent),var(--accent)) 0 11px/18px 2px;background-repeat:no-repeat}
+.filter-state{color:#aec0cb;font-size:12px;border-left:1px solid #41545f;padding-left:10px}.filter-state.dirty{color:#f6cb87}
+.filter-state:empty{display:none}#report-filters:has(.choice-picker[open]){position:relative;z-index:5}
+#report-filters fieldset{display:flex;align-items:end;flex-wrap:wrap;gap:14px;border:0;min-width:0;padding:16px 18px 18px;margin:0}
+#report-filters fieldset>label,.choice-picker{flex:1 1 11rem;min-width:0}
+#report-filters label,.choice-picker summary{display:grid;gap:7px;color:#c3d3de;font-size:13px;font-weight:550}
+#report-filters [hidden]{display:none}
+#report-filters :is(select,input,textarea,.choice-value){font:inherit;font-weight:450;font-size:14px;width:100%;min-width:0;min-height:44px;padding:10px 13px;border-radius:9px;border:1px solid #425766;background:#0d1b27;color:var(--text);transition:border-color .16s,box-shadow .16s}
+#report-filters input::placeholder{color:#95a8b6}
+.choice-picker{position:relative}.choice-picker[open]{z-index:4}
+.choice-picker summary{cursor:pointer;list-style:none}
+.choice-picker summary::-webkit-details-marker{display:none}
+.choice-value{display:block;overflow-wrap:anywhere}
+.choice-value::before{content:"";float:right;width:7px;height:7px;margin:5px 3px 0 12px;border:solid #aabfce;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);transition:transform .15s}
+.choice-picker[open] .choice-value::before{transform:translateY(3px) rotate(225deg)}
+.choice-panel{position:absolute;inset:auto 0 auto 0;top:calc(100% + 6px);padding:8px;border:1px solid #4c6875;border-radius:12px;background:#192a38;box-shadow:0 14px 32px #03101ed9;color:var(--text)}
+.choice-list{display:grid;gap:2px;max-height:min(230px,40vh);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;margin-top:5px}
+#report-filters button{font:inherit;cursor:pointer}
+#report-filters .choice-row{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-height:38px;padding:8px 12px;border:0;border-radius:6px;background:transparent;color:var(--text);text-align:left;font-size:14px;overflow-wrap:anywhere}
+#report-filters .choice-row:hover,#report-filters .choice-row:focus-visible{background:#2b4050;outline-offset:-2px}
+#report-filters .choice-row[aria-selected=true]{background:#1d4647;color:#a5eee0}
+.choice-row[aria-selected=true]::after{content:"✓";flex:none}
+.choice-hint{display:block;padding:8px 12px;font-size:13px;color:var(--muted)}.choice-hint:empty{display:none}
+.choice-picker[inert],fieldset:disabled .choice-picker{opacity:.6;pointer-events:none}
+#report-filters textarea{resize:vertical}
+#report-filters .filter-apply{min-height:44px;padding:0 23px;border:1px solid #99eada;border-radius:9px;background:#83dfcd;color:#102c2c;font-weight:700;white-space:nowrap}
+#report-filters .filter-apply:hover{background:#a3ecdf}#report-filters .filter-apply:active{transform:translateY(1px)}
+#report-filters .filter-clear{margin-left:auto;padding:5px 4px;border:0;background:transparent;color:#b7d4dd;font-size:13px}
+#report-filters .filter-clear:enabled:hover{color:var(--accent);text-decoration:underline}
+#report-filters :disabled{opacity:.6;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#report-filters output{display:block;color:var(--muted)}#report-filters output:not(:empty){padding:0 18px 12px}
+@container(max-width:460px){ #report-filters fieldset{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:14px}#report-filters header{padding:11px 14px}.filter-apply{width:100%}.choice-list{max-height:175px}}
+footer{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:12px;color:var(--muted);padding:10px 0 2px;overflow-wrap:anywhere}
+@media(max-width:820px){.blocks>section:not(.metric-card){grid-column:span 12}}
+@media(max-width:600px){.blocks{display:flex;flex-wrap:wrap}
+  .blocks>section{flex:1 1 100%}.blocks>.metric-card{flex-basis:150px}.blocks>.metric-card.wide{flex-basis:100%}
+  td,th{padding:8px 10px}}
+.page-div,.page-section,.page-details[open]{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:clamp(10px,1vw,18px);align-content:start}
+[class^="page-"]{min-width:0;grid-column:span var(--page-span,12)}
+.page-div>section:only-child{grid-column:1/-1}
+.page-section,.page-details{background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 8%,var(--surface)),var(--surface) 60%);border:1px solid var(--border);border-radius:14px;padding:clamp(12px,1.6vw,22px)}
+.page-h2,.page-h3,.page-p{margin:0;overflow-wrap:anywhere}.page-h2{color:var(--accent);font-size:1.2rem}
+.page-summary{cursor:pointer;font-weight:650;color:var(--accent)}.page-summary:hover{text-decoration:underline}
+.expand-view,.report-dialog button{float:right;cursor:pointer;border:1px solid var(--border);border-radius:20px;padding:4px 12px;color:var(--muted);background:var(--head);font:inherit;font-size:12px;margin:0 0 8px 10px}
+.expand-view:hover,.report-dialog button:hover{color:var(--accent);border-color:var(--accent)}.chart,.table{clear:both}
+.report-dialog{width:min(94vw,1500px);max-height:94vh;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:clamp(12px,2vw,30px)}
+.report-dialog::backdrop{background:#03101dd9}.report-dialog .chart{height:min(72vh,780px)}.report-dialog .table{max-height:72vh}
+#report-filters :is(input,select,textarea,.choice-value):hover{border-color:#688894}
+#report-filters :is(input,select,textarea):focus-visible,.choice-picker[open] .choice-value{border-color:var(--accent);box-shadow:0 0 0 3px #74d8cd22}
+.choice-picker[open] .choice-panel,.report-dialog[open]{animation:reveal .18s ease-out}
+#report-filters:has(fieldset:disabled) output{color:var(--accent)}
+@keyframes reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+@media(max-width:820px){[class^="page-"],:is(.page-div,.page-section,.page-details)>section{grid-column:1/-1}}
+@media(max-width:600px){.blocks>[class^="page-"]{flex:1 1 100%}}
+@media(prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}}
+</style></head>
+<body><main>
+{% if filter_options is not none %}<form id="report-filters" hidden aria-label="报表筛选" data-report="{{ report_id }}" data-version="{{ version }}"{% if has_date_columns %} data-date-columns{% endif %} data-options="{{ filter_options|tojson|forceescape }}"><header><h2><span class="filter-icon" aria-hidden="true"></span>筛选条件</h2><span class="filter-state" aria-live="polite"></span><button class="filter-clear" type="button" hidden>清除条件</button></header><fieldset></fieldset><output aria-live="polite"></output></form>{% endif %}
+{% if filter_options is not none %}<template id="choice-picker"><details class="choice-picker"><summary><span></span><span class="choice-value"></span></summary><div class="choice-panel"><input type="search" maxlength="100"><select hidden></select><div class="choice-list" role="listbox"></div><span class="choice-hint" role="status"></span></div></details></template>{% endif %}
+{% if summary %}<aside class="summary" aria-label="报表概述"><p>{{ summary }}</p></aside>{% endif %}
+{% if truncated %}<p class="notice">部分结果已截断，只展示限定范围内的数据，不能作为全量统计。</p>{% endif %}
+<div class="blocks">{% for part in parts %}{% if part is integer %}{% set visual = visuals[part-1] %}{% set dataset = visual.dataset %}<section style="--report-columns: {{ visual.columns }}"{% if visual.block.kind == 'metric' %} class="metric-card{% if visual.columns > 6 %} wide{% endif %}"{% endif %}>
+{% if visual.block.title %}<h2>{{ visual.block.title }}</h2>{% elif visual.block.kind == 'metric' %}<h2>{{ labels[visual.block.y] }}</h2>{% elif visual.block.kind != 'table' %}<h2>{{ labels[visual.block.x] }} · {{ labels[visual.block.y] }}</h2>{% endif %}
+{% if not dataset.rows %}<p class="empty-state">当前筛选范围内没有数据。</p>
+{% elif visual.block.kind == 'metric' %}<p class="metric">{{ visual.metric if visual.metric is not none else '—' }}{% if visual.metric is not none and visual.block.unit %} <span class="unit">{{ visual.block.unit }}</span>{% endif %}</p>
+{% if visual.note is not none %}<p class="metric-note">{{ labels[visual.block.noteField] }} {{ visual.note }}{% if visual.block.noteUnit %} {{ visual.block.noteUnit }}{% endif %}</p>{% endif %}
+{% elif visual.chart %}
+{% if visual.block.unit %}<p class="chart-unit">单位 {{ visual.block.unit }}</p>{% endif %}
+<div class="chart" role="img" aria-label="{{ visual.block.title or (labels[visual.block.x] ~ ' · ' ~ labels[visual.block.y]) }}" data-option="{{ visual.chart|tojson|forceescape }}">图表等待绘制，请确认页面已启用脚本。</div>
+{% elif visual.block.kind == 'table' %}
+<div class="table" role="region" aria-label="{{ visual.block.title or '报表数据' }}" tabindex="0">
+<table>
+<thead><tr>{% for name in dataset.columns %}<th scope="col"{% if name in visual.numeric_columns %} class="numeric"{% endif %}>{{ labels[name] }}</th>{% endfor %}</tr></thead>
+<tbody>{% for row in dataset.rows %}<tr>{% for name in dataset.columns %}
+{% set value = row[name] %}<td{% if name in visual.numeric_columns %} class="numeric"{% endif %}>
+{%- if value is none %}—
+{%- elif name == visual.block.statusField %}
+  {%- set tone = visual.block.statusColors.get(value|string) -%}
+  <span class="badge{% if tone %} badge-{{ tone }}{% endif %}">{{ decimal_text(value) if name in visual.numeric_columns else value }}</span>
+{%- elif name in visual.numeric_columns %}{{ decimal_text(value) }}
+{%- else %}{{ value }}
+{%- endif -%}
+</td>{% endfor %}</tr>{% endfor %}</tbody>
+</table>
+</div>{% endif %}
+</section>{% else %}{{ part }}{% endif %}{% endfor %}</div>
+<footer><span>数据时间 {{ generated_at }}</span><span>{% if dataset_count == 1 %}返回 {{ returned_rows }} 行{% else %}使用 {{ dataset_count }} 组查询结果{% endif %} · 版本 {{ version }}</span></footer>
+</main>{% if has_charts %}<template id="echarts-license">{{ chart_license }}</template>{% endif %}{% for script in scripts %}<script>{{ script|safe }}</script>{% endfor %}{% if filter_options is not none %}<script>{{ filter_script|safe }}</script>{% endif %}</body></html>

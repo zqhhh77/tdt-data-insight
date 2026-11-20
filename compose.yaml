@@ -1,0 +1,23 @@
+services:
+  api:
+    build: .
+    env_file: .env
+    volumes:
+      - ./config.local.json:/app/config.local.json:ro
+      - report-data:/app/var/reports
+    ports:
+      - '127.0.0.1:8000:8000'
+    restart: unless-stopped
+    mem_limit: 512m
+  worker:
+    build: .
+    command: ['uv', 'run', '--locked', '--no-dev', 'python', '-m', 'server.tasks.worker']
+    env_file: .env
+    volumes:
+      - ./config.local.json:/app/config.local.json:ro
+      - report-data:/app/var/reports
+    restart: unless-stopped
+    mem_limit: 1g
+
+volumes:
+  report-data:
