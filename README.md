@@ -20,7 +20,6 @@ server/
   config.py            环境变量和管理员权限配置
   database.py          独立 MySQL 连接池
   manage.py            初始化及升级平台库
-web/                   中文界面、本地 amis SDK 和报表组件渲染
 report-templates/      离线 ECharts Canvas 图表、指标卡和表格模板
 skills/database-report/ AgentScope 查询工作流和三个参考文档
 migrations/            平台 MySQL 初始化 DDL
@@ -50,7 +49,7 @@ uv run --locked uvicorn server.api.app:app --host 127.0.0.1 --port 8000
 uv run --locked python -m server.tasks.worker
 ```
 
-访问 `http://127.0.0.1:8000`。管理员确认允许向模型发送授权结构和五行预览后，将全局策略的 `model_data_allowed` 设为 `true`；下载权限由 `download` 独立控制。API 和 Worker 必须使用同一个 `TDT_REPORT_DIR`，容器部署时挂载同一持久卷。
+外部前端通过宿主网关接入报表 API。管理员确认允许向模型发送授权结构和五行预览后，将全局策略的 `model_data_allowed` 设为 `true`；下载权限由 `download` 独立控制。API 和 Worker 必须使用同一个 `TDT_REPORT_DIR`，容器部署时挂载同一持久卷。
 
 ## 跨库授权
 

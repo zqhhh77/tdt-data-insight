@@ -64,7 +64,6 @@ def mysql_env(request):
         platform_mysql_url=parsed.set(username=writer, password=password, database=platform).render_as_string(
             hide_password=False
         ),
-        trusted_proxy_ips="testclient",
         max_active=2,
     )
     store = Store(settings)

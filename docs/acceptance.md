@@ -49,7 +49,7 @@
 - 使用已配置真实模型验证“原有柱状图和折线图各占一半、表格移到底部并占满一行”：1 次模型请求、约 16.44 秒，生产发布工具接收到 bar/half、line/half、table/full，复用原 datasetId，未调用元数据或查询工具。发布存储由本地替身承接、HTML 使用生产渲染器生成，未连接 MySQL，不能视为真实版本事务验收。证据为 `var/layout-smoke-result.json`；当前布局预览为 `var/webview-check/layout-preview.png`。
 - 等待体验改为真实阶段事件：准备、分析、元数据、查询方案、权限检查、开销检查、查询、读取结果、已返回行数、展示方案、渲染和保存。刷新直接走原查询流程；展示修订记录原数据读取。不会按时间自动推进阶段或伪造百分比。
 - 任务快照恢复最近 20 条带序号和时间的事件，SSE 带事件序号；前端忽略迟到旧状态、去重记录，分别展示连接健康和业务进展。阶段等待超过 20 秒仅提示尚未收到后续进展，不估算剩余时间。等待补充继续核对状态，取消收到请求与确实停止分开显示。
-- `tests/test_progress.py` 离线验证模型等待阶段、拒绝查询不连接数据库、执行/读取事件时机及读取中断的连接清理。`tests/browser_progress.js` 使用实际前端资源、模拟 API 和 EventSource，通过步骤/行数、乱序去重、暂时失败恢复、游标重连、长等待、补充恢复、取消确认、终态计时、20 条上限、页面恢复、窄屏和权限失效停止等浏览器断言；这不是实际 MySQL/SSE 代理验收。
+- `tests/test_progress.py` 离线验证模型等待阶段、拒绝查询不连接数据库、执行/读取事件时机及读取中断的连接清理。
 - HTTP 测试确认数字 code 与状态码一致、中文 message、校验详情不回显敏感输入、404 统一响应，以及首页/资源可读取。
 - 真实 AgentScope SDK 在本地模拟 HTTP 模型响应下验证工具装配、完整 Skill/相对参考注入、迭代后收尾请求仍受硬预算约束、自动上下文压缩与压缩回退预算。
 - Playwright 使用真实前端资源和后端实际渲染的测试 HTML，**业务 API 由浏览器路由模拟**：生成/修订/刷新三个按钮完成，网络提交字段分别为 instruction/sessionId/idempotencyKey、instruction/baseVersion/idempotencyKey、baseVersion/idempotencyKey；无 SQL/身份字段。

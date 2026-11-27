@@ -54,8 +54,8 @@ def test_validation_and_error_envelope_never_echo_input():
             assert invalid.status_code == invalid.json()["code"] == 400
             assert invalid.json()["data"]["fields"][0]["field"] == "body." + field
         assert client.get("/missing").json() == {"code": 404, "message": "资源不存在", "data": None}
-        assert client.get("/").status_code == 200
-        assert client.get("/assets/app.js").status_code == 200
+        for path in ("/", "/assets/app.js", "/embedded-test"):
+            assert client.get(path).status_code == 404
 
 
 def test_report_without_filters_executes_saved_sql_for_every_read(tmp_path):
@@ -323,20 +323,12 @@ def test_filter_choices_uses_saved_query_and_search_binding(monkeypatch):
         assert client.get(url + "&parameter=port&search=" + "x" * 101).status_code == 400
 
 
-def test_identity_comes_only_from_a_trusted_proxy_header():
+def test_identity_accepts_user_id_from_remote_proxy():
     policy = Policy(policy_version="1")
-
-    def settings(trusted):
-        return SimpleNamespace(trusted_proxy_ips=trusted, policy=lambda: policy)
-
-    untrusted = create_app(settings("127.0.0.1"), store=object())
-    with TestClient(untrusted, raise_server_exceptions=False) as client:
+    app = create_app(SimpleNamespace(policy=lambda: policy), store=object())
+    with TestClient(app, client=("192.168.0.99", 49412), raise_server_exceptions=False) as client:
         assert client.post("/api/login", json={}).status_code == 404
         assert client.post("/api/logout", json={}).status_code == 404
-        response = client.get("/api/identity", headers={"user_id": "user-42"})
-        assert response.status_code == response.json()["code"] == 401
-    trusted = create_app(settings("testclient"), store=object())
-    with TestClient(trusted, raise_server_exceptions=False) as client:
         response = client.get("/api/identity")
         assert response.status_code == response.json()["code"] == 401
         response = client.get("/api/identity", headers={"user_id": "user-42"})
@@ -351,12 +343,45 @@ def test_identity_comes_only_from_a_trusted_proxy_header():
 
 
 def test_local_proxy_requires_user_id_header():
-    settings = SimpleNamespace(trusted_proxy_ips="127.0.0.1", policy=lambda: Policy(policy_version="1"))
+    settings = SimpleNamespace(policy=lambda: Policy(policy_version="1"))
     app = create_app(settings, store=object())
     with TestClient(app, client=("127.0.0.1", 39000)) as client:
         assert client.get("/api/identity").status_code == 401
         assert client.get("/api/identity", headers={"X-User-Id": "alice"}).status_code == 401
         assert client.get("/api/identity", headers={"user_id": "alice"}).json()["data"]["userId"] == "alice"
+
+
+def test_proxied_writes_accept_gateway_origin(monkeypatch):
+    submitted = []
+    moved = []
+    deleted = []
+    store = SimpleNamespace(
+        submit=lambda *args: submitted.append(args) or "task-1",
+        task=lambda *args: {"id": "task-1"},
+        move_report=lambda *args: moved.append(args),
+        remove_category=lambda *args: deleted.append(args),
+    )
+    monkeypatch.setattr("server.api.app.rate_limit", lambda *_: None)
+    policy = Policy(policy_version="1")
+    settings = SimpleNamespace(policy=lambda: policy)
+    category_id = "a" * 32
+    body = {"instruction": "统计", "categoryId": category_id, "idempotencyKey": "gateway-test"}
+    headers = {"user_id": "alice", "Origin": "https://portal.example"}
+    with TestClient(create_app(settings, store=store), base_url="http://backend.example") as client:
+        denied = client.post("/api/report-tasks", headers={"Origin": headers["Origin"]}, json=body)
+        assert denied.status_code == 401
+        assert denied.json()["message"] == "缺少有效的用户身份"
+        assert client.post("/api/report-tasks", headers=headers, json=body).status_code == 200
+        assert (
+            client.put("/api/reports/demo/category", headers=headers, json={"categoryId": category_id}).status_code
+            == 200
+        )
+        assert client.delete(f"/api/report-categories/{category_id}", headers=headers).status_code == 200
+    assert submitted == [
+        ("alice", policy, "generate", {"instruction": "统计", "categoryId": category_id}, "gateway-test")
+    ]
+    assert moved == [("demo", policy, category_id)]
+    assert deleted == [("alice", category_id)]
 
 
 @pytest.mark.parametrize("error", [Failure("数据库暂不可用", 503), SQLAlchemyError(), RuntimeError()])
@@ -365,7 +390,7 @@ def test_server_failures_return_500(error):
         raise error
 
     store = SimpleNamespace(move_report=unavailable)
-    settings = SimpleNamespace(trusted_proxy_ips="testclient", policy=lambda: Policy(policy_version="1"))
+    settings = SimpleNamespace(policy=lambda: Policy(policy_version="1"))
     with TestClient(create_app(settings, store=store), raise_server_exceptions=False) as client:
         response = client.put("/api/reports/demo/category", headers={"user_id": "alice"}, json={"categoryId": "a" * 32})
     assert response.status_code == response.json()["code"] == 500
@@ -376,7 +401,7 @@ def test_delete_report_uses_identity_and_returns_empty_success():
     policy = Policy(policy_version="1")
     deleted = []
     store = SimpleNamespace(remove_report=lambda *args: deleted.append(args))
-    settings = SimpleNamespace(trusted_proxy_ips="testclient", policy=lambda: policy)
+    settings = SimpleNamespace(policy=lambda: policy)
     with TestClient(create_app(settings, store=store)) as client:
         response = client.delete("/api/reports/report-1", headers={"user_id": "alice"})
     assert response.json() == {"code": 200, "message": "删除成功", "data": None}
@@ -407,7 +432,7 @@ def test_active_report_tasks_can_be_discovered_without_a_task_id():
         queries.append(args)
         return [row]
 
-    settings = SimpleNamespace(trusted_proxy_ips="testclient", policy=lambda: policy, time_zone=ZoneInfo("UTC"))
+    settings = SimpleNamespace(policy=lambda: policy, time_zone=ZoneInfo("UTC"))
     with TestClient(create_app(settings, store=SimpleNamespace(active_report_tasks=active_report_tasks))) as client:
         assert client.get("/api/report-tasks").status_code == 401
         result = client.get("/api/report-tasks", headers={"user_id": "alice"})
@@ -432,9 +457,7 @@ def test_report_creation_returns_the_server_session_id(monkeypatch):
 
     monkeypatch.setattr(api, "rate_limit", lambda *_: None)
     store = SimpleNamespace(submit=submit, task=lambda *_: snapshot)
-    app = create_app(
-        SimpleNamespace(trusted_proxy_ips="testclient", policy=lambda: policy, time_zone=ZoneInfo("UTC")), store=store
-    )
+    app = create_app(SimpleNamespace(policy=lambda: policy, time_zone=ZoneInfo("UTC")), store=store)
     with TestClient(app) as client:
         result = client.post(
             "/api/report-tasks", headers={"user_id": "alice"}, json=dict(payload, idempotencyKey="abcdefgh")
@@ -555,7 +578,7 @@ async def test_report_sse_delivers_conversation_and_published_version(mode, even
                 return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: rows))
 
     policy = Policy(policy_version="1")
-    app = create_app(SimpleNamespace(trusted_proxy_ips="testclient", policy=lambda: policy))
+    app = create_app(SimpleNamespace(policy=lambda: policy))
     app.state.store = Store()
     app.state.choice_query = SimpleNamespace(execute=lambda *_: fresh)
     headers = [(b"user_id", b"alice")]

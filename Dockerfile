@@ -6,7 +6,6 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --locked --no-dev
 COPY server ./server
-COPY web ./web
 COPY report-templates ./report-templates
 COPY skills ./skills
 COPY migrations ./migrations

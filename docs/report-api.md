@@ -49,18 +49,7 @@
 
 推荐由独立前端使用百度 amis 的 `chart` 组件渲染 `blocks[].option`。服务端返回的 `option` 已经是完整的 ECharts 配置，前端不需要再安装一份 ECharts，也不需要调用 `echarts.init()` 或 `setOption()`；amis 的 `chart` 组件会使用其内部 ECharts 完成 Canvas 绘制。
 
-本仓库当前使用 amis 6.13.0。独立前端应整体复制或按自己的构建方式安装同一版本，不能只复制 `sdk.js`。使用仓库内置静态文件时，至少保持以下目录结构，使 SDK 可以继续加载 `charts.js` 等分包：
-
-```text
-vendor/amis-6.13.0/
-  sdk.css
-  sdk.js
-  charts.js
-  rest.js
-  iconfont.css
-```
-
-页面先加载 amis 资源，再挂载报表：
+独立前端可通过自己的构建流程安装 amis，或在前端项目中部署完整 SDK。页面先加载 amis 资源，再挂载报表：
 
 ```html
 <link rel="stylesheet" href="/vendor/amis-6.13.0/sdk.css">
@@ -99,30 +88,6 @@ const schema = {
 
 const amis = amisRequire("amis/embed");
 amis.embed("#report-view", schema);
-```
-
-也可以直接复用本仓库 `web/report-renderer.js` 中的 `buildReportView()` 和 `mountReport()`。该实现已经处理指标卡、表格、图表、空数据、筛选控件、12 栏宽度、日期格式和大屏样式。独立前端需要为它提供两个适配函数：
-
-```javascript
-const instance = mountReport(document.querySelector("#report-view"), response.data, {
-  choices: async (datasetId, parameter, search) => {
-    const query = new URLSearchParams({
-      v: response.data.version,
-      datasetId,
-      parameter,
-      search
-    });
-    const result = await request(`/api/reports/${response.data.reportId}/filter-choices?${query}`);
-    return result.rows;
-  },
-  refresh: async changes => {
-    const result = await request(`/api/reports/${response.data.reportId}/data`, {
-      method: "POST",
-      body: JSON.stringify({baseVersion: response.data.version, ...changes})
-    });
-    instance.updateReport(result.data);
-  }
-});
 ```
 
 独立前端的接入顺序为：
@@ -451,7 +416,7 @@ data: {"code":200,"message":"连接正常","data":{"taskId":"t1","sessionId":"s1
 | HTTP / `code` | 场景与处理 |
 | --- | --- |
 | `400` | 参数缺失、未知字段、筛选值类型或时间范围无效。请求模型校验详情在 `data.fields`，普通业务校验读取 `message` |
-| `401` | 身份缺失、代理来源不可信、跨站写操作或无下载权限 |
+| `401` | 身份缺失或无效、无下载权限，或查询违反数据访问策略 |
 | `404` | 路由、指定版本或候选来源不存在 |
 | `409` | 基础版本过期、幂等键内容冲突、类别重名或仍被使用、报表存在未结束任务、任务当前状态不允许回答。依据中文说明处理 |
 | `413` | 请求体超过 16000 字节 |

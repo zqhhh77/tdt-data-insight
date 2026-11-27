@@ -461,7 +461,7 @@ def test_wait_input_releases_slot_and_expires(mysql_env):
     assert store.task(task, "alice", policy)["phase"] == "expired"
 
 
-def test_http_proxy_identity_origin_download_sse_and_scope_change(mysql_env):
+def test_http_proxy_identity_download_sse_and_scope_change(mysql_env):
     settings, store, _, _, _, _, policy_path = mysql_env
     task, report, _ = generate(mysql_env)
     with TestClient(create_app(settings, store), raise_server_exceptions=False) as client:
@@ -469,14 +469,6 @@ def test_http_proxy_identity_origin_download_sse_and_scope_change(mysql_env):
         alice = {"user_id": "alice"}
         assert client.get("/api/identity", headers=alice).json()["data"]["userId"] == "alice"
         assert client.get(f"/reports/{report['reportId']}", headers=alice).status_code == 200
-        assert (
-            client.post(
-                f"/api/report-tasks/{task}/cancel",
-                json={},
-                headers=alice | {"Origin": "https://untrusted.example"},
-            ).status_code
-            == 401
-        )
         stream = client.get(f"/api/report-tasks/{task}/events", headers=alice)
         assert "completed" in stream.text and "SELECT" not in stream.text
         assert client.get(f"/api/reports/{report['reportId']}/download", headers=alice).status_code == 200

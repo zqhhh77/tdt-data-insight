@@ -9,13 +9,12 @@ from datetime import datetime
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
 
 from ..agent.session import restore_conversation
-from ..config import DEFAULT_TIME_ZONE, DISPLAY_TIME_FORMAT, QUERY_CONCURRENCY, ROOT, Failure, Settings
+from ..config import DEFAULT_TIME_ZONE, DISPLAY_TIME_FORMAT, QUERY_CONCURRENCY, Failure, Settings
 from ..contracts import (
     ActiveVersion,
     Answer,
@@ -165,16 +164,6 @@ def create_app(settings=None, store=None):
     @app.exception_handler(SQLAlchemyError)
     async def database_unavailable(request, error):
         return response(code=500, message="数据库暂不可用，请检查配置后重试")
-
-    @app.get("/", response_class=HTMLResponse)
-    def index():
-        return (ROOT / "web/index.html").read_text(encoding="utf-8")
-
-    app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
-
-    @app.get("/embedded-test")
-    def embedded_preview(identity=Depends(authenticate)):
-        return FileResponse(ROOT / "web/preview.html")
 
     @app.get("/api/identity")
     def identity(current=Depends(authenticate)):

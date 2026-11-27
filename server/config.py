@@ -89,7 +89,6 @@ class Settings(BaseSettings):
     model_context_tokens: int = Field(32768, ge=8192, le=2000000)
     fast_single_query: bool = False
     adaptive_reasoning: bool = False
-    trusted_proxy_ips: str = "127.0.0.1,::1"
     time_zone: ZoneInfo = DEFAULT_TIME_ZONE
     max_queue: int = Field(32, ge=1, le=1000)
     max_active: int = Field(2, ge=1, le=16)

@@ -5,6 +5,7 @@ import time
 from fastapi import Request
 
 from ..config import Failure
+from ..diagnostics import logger
 
 
 def digest(value):
@@ -33,15 +34,19 @@ def rate_limit(store, key, maximum=20, seconds=60):
 def authenticate(request: Request):
     settings = request.app.state.settings
     peer = request.client.host if request.client else ""
-    trusted = {item.strip() for item in settings.trusted_proxy_ips.split(",") if item.strip()}
-    if peer not in trusted:
-        raise Failure("身份来源不可信", 403)
     user_id = request.headers.get("user_id", "").strip()
-    if not re.fullmatch(r"[\w.@:-]{1,80}", user_id):
+    valid_user_id = bool(re.fullmatch(r"[\w.@:-]{1,80}", user_id))
+    is_write = request.method not in {"GET", "HEAD", "OPTIONS"}
+    if request.method == "GET" and request.scope["path"] == "/api/reports":
+        logger.info(
+            "报表列表收到请求 peer=%s username=%r user_id=%r valid_user_id=%s",
+            peer,
+            request.headers.get("username"),
+            request.headers.get("user_id"),
+            valid_user_id,
+        )
+    if not valid_user_id:
+        if is_write:
+            logger.warning("写请求缺少有效的用户身份 method=%s path=%r peer=%s", request.method, request.url.path, peer)
         raise Failure("缺少有效的用户身份", 401)
-    policy = settings.policy()
-    if request.method not in {"GET", "HEAD", "OPTIONS"}:
-        origin = request.headers.get("origin")
-        if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
-            raise Failure("不允许跨站操作", 403)
-    return user_id, policy
+    return user_id, settings.policy()

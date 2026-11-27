@@ -4,8 +4,6 @@
 
 独立前端通过同源网关调用 `/api/reports/{reportId}/data`，首次打开用 GET，应用筛选用 POST。两者均执行版本保存的查询并将返回的 `data` 交给前端模板。详见[页面 JSON 契约](report-api.md#页面-json-契约)。
 
-`/embedded-test` 是只读预览入口，使用相同的 amis 模板。
-
 ## 自然语言修改布局
 
 输入是自由文本，由模型结合当前报表理解语义，没有固定口令、关键词匹配或必填句式。下面的表达仅为举例；用户可以用自己的说法描述顺序、位置、大小或希望呈现的效果，不需要知道内部布局参数。
@@ -66,7 +64,7 @@ docker compose -f compose.yaml -f compose.deploy.yaml up -d --no-build
 
 从旧版升级时，在执行 `init-db` 前先停止旧版 API 和 Worker。两个服务使用同一发布版本并共享报表卷。
 
-平台没有独立登录页、密码、认证 Cookie 或 CSRF Token。宿主系统先认证用户，反向代理用宿主认证结果覆盖 `user_id` 请求头。`proxy_set_header` 的值使用认证模块提供的变量。应用根据连接的实际源 IP 核对 `TDT_TRUSTED_PROXY_IPS`，并对写请求检查同源 Origin，不启用 CORS。生产应只让受信代理访问应用监听端口，使用 HTTPS，并正确传递 Host 和协议。
+平台没有独立登录页、密码、认证 Cookie 或 CSRF Token。宿主系统先认证用户，反向代理用宿主认证结果覆盖 `user_id` 请求头。`proxy_set_header` 的值使用认证模块提供的变量。应用校验 `user_id` 的格式。生产应通过网络配置只允许认证网关访问应用监听端口，并使用 HTTPS、正确传递 Host 和协议。
 
 ```nginx
 location / {
@@ -77,8 +75,6 @@ location / {
     proxy_pass http://127.0.0.1:8000/;
 }
 ```
-
-反向代理通过 `127.0.0.1` 或 `::1` 连接后端时，直接使用后端内置的信任范围。代理与后端分开部署时，可通过 `TDT_TRUSTED_PROXY_IPS` 指定后端看到的代理来源地址，多个地址用逗号分隔。
 
 ## SSE 代理示例
 
