@@ -10,6 +10,7 @@ from ..config import Failure
 from ..contracts import ReportFilter, TimeRange
 from ..diagnostics import operation
 from .refresh import check_partition_range, date_value, query_filters, validate_filter
+from .sql import execute_sql
 
 
 def script_definition(script, filters, bounds, time_range):
@@ -23,11 +24,10 @@ def script_definition(script, filters, bounds, time_range):
             TypeAdapter(TimeRange).validate_python(time_range), mode="json", exclude_none=True
         )
     except ValidationError as error:
-        field = ".".join(map(str, error.errors()[0]["loc"]))
-        raise Failure(f"请检查筛选定义或时间规则中的字段 {field}") from None
+        raise Failure(f"筛选定义或时间规则校验失败：{error}") from None
     specs = {name: spec.model_dump() for name, spec in specs.items()}
-    for spec in specs.values():
-        validate_filter(spec, spec["default"])
+    for name, spec in specs.items():
+        validate_filter(name, spec, spec["default"])
     if bounds or mode != "fixed":
         if (
             len(bounds) != 2
@@ -55,6 +55,7 @@ def script_definition(script, filters, bounds, time_range):
 
 def sample_trials(default, candidates, previous, time_bounds):
     """Select examples per filter, sharing one query across several filters when possible."""
+
     def examples(values):
         for name, value in values.items():
             if name in time_bounds:
@@ -161,3 +162,13 @@ def execute_script(script, data, values, tables, query, policy, cancelled, progr
         raise Failure("不同筛选条件下的查询结果列或类型发生变化")
     del fresh["sql"]
     return data | fresh | dict(parameters=values, queryVersion=2)
+
+
+def execute_saved(store, query, data, values, tables, policy, cancelled, progress=None):
+    if data.get("dialect") != "mysql" or data.get("queryVersion") not in (1, 2, 3):
+        raise Failure("查询定义版本不兼容，请重新生成报表", 409)
+    if data["queryVersion"] == 1:
+        return query.execute(data["sql"], values, policy, cancelled, progress)
+    source = data.get("script") or store.read_script(data["scriptPath"])
+    execute = execute_sql if data["queryVersion"] == 3 else execute_script
+    return execute(source, data, values, tables, query, policy, cancelled, progress)

@@ -1,14 +1,16 @@
+import json
 import threading
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from sqlalchemy.exc import OperationalError, StatementError
 
 from server.agent.runtime import Runtime
 from server.config import Failure, Settings
 from server.query.service import QueryService
-from server.tasks.store import Store
+from server.tasks.store import Store, public_event
 
 
 def test_old_token_reservation_does_not_block_the_next_model_call():
@@ -17,15 +19,129 @@ def test_old_token_reservation_does_not_block_the_next_model_call():
     store.guard.return_value = ({"budget_usage": '{"model":9,"tokens":999999}'}, None)
     runtime = Runtime(Settings(_env_file=None), store, None, None, {"id": "task"}, threading.Event())
     assert runtime.consume("model") == 10
-    assert '"model":10' in db.exec_driver_sql.call_args.args[1][0]
+    saved = db.exec_driver_sql.call_args.args[1][0]
+    assert json.loads(saved)["parent"] == {"model": 10, "tool": 0}
+
+
+def test_child_budget_does_not_reduce_parent_budget():
+    task = {"budget_usage": '{"model":5,"tool":8}'}
+    db, store = Mock(), Mock()
+    store.db.return_value = nullcontext(db)
+    store.guard.side_effect = lambda *_: (task, None)
+
+    def execute(sql, params):
+        if sql.startswith("UPDATE tasks SET budget_usage"):
+            task["budget_usage"] = params[0]
+
+    db.exec_driver_sql.side_effect = execute
+    runtime = Runtime(Settings(_env_file=None), store, None, None, {"id": "task"}, threading.Event())
+    assert runtime.consume("model", "validation-a") == 1
+    usage = json.loads(task["budget_usage"])
+    assert usage["parent"] == {"model": 5, "tool": 8}
+    assert usage["children"]["validation-a"] == {"model": 1}
+    assert runtime.model_usage == runtime.tool_usage == 0
+    assert [runtime.consume("model", "validation-a") for _ in range(2)] == [2, 3]
+    with pytest.raises(Failure, match="当前 Agent"):
+        runtime.consume("model", "validation-a")
+    assert [runtime.consume("tool", "validation-b") for _ in range(6)] == list(range(1, 7))
+    with pytest.raises(Failure, match="当前 Agent"):
+        runtime.consume("tool", "validation-b")
+    runtime.consume("model")
+    assert runtime.model_usage == 6
+
+
+def test_display_explorer_has_larger_independent_budget():
+    task = {"budget_usage": "{}"}
+    db, store = Mock(), Mock()
+    store.db.return_value = nullcontext(db)
+    store.guard.side_effect = lambda *_: (task, None)
+
+    def execute(sql, params):
+        if sql.startswith("UPDATE tasks SET budget_usage"):
+            task["budget_usage"] = params[0]
+
+    db.exec_driver_sql.side_effect = execute
+    runtime = Runtime(Settings(_env_file=None), store, None, None, {"id": "task"}, threading.Event())
+    assert [runtime.consume("model", "display-a") for _ in range(6)] == list(range(1, 7))
+    with pytest.raises(Failure, match="当前 Agent"):
+        runtime.consume("model", "display-a")
+    assert [runtime.consume("tool", "display-a") for _ in range(12)] == list(range(1, 13))
+    with pytest.raises(Failure, match="当前 Agent"):
+        runtime.consume("tool", "display-a")
+    assert runtime.model_usage == runtime.tool_usage == 0
+
+
+def test_completed_task_accepts_the_final_activity_status():
+    store = object.__new__(Store)
+    db = Mock()
+    db.exec_driver_sql.return_value.scalar.return_value = "completed"
+    store.db = Mock(return_value=nullcontext(db))
+    store.guard = Mock()
+    store.write_public_events = Mock()
+    activity = {"activityId": "publish", "kind": "tool", "status": "succeeded"}
+
+    store.activities("task", activity)
+
+    store.guard.assert_not_called()
+    written = store.write_public_events.call_args.args[2][0]
+    assert written == {"type": "activity.updated", "activity": activity}
+
+
+def test_clarification_finishes_its_tool_while_waiting_for_input():
+    store = object.__new__(Store)
+    db = Mock()
+    db.exec_driver_sql.return_value.scalar.return_value = "waiting_input"
+    store.db = Mock(return_value=nullcontext(db))
+    store.guard = Mock()
+    store.write_public_events = Mock()
+    activity = {
+        "activityId": "clarify",
+        "kind": "tool",
+        "tool": "request_clarification",
+        "status": "succeeded",
+    }
+
+    store.activities("task", activity)
+    store.guard.assert_not_called()
+    assert store.write_public_events.call_args.args[2] == [{"type": "activity.updated", "activity": activity}]
+
+    store.activities("task", activity | {"status": "running"})
+    store.guard.assert_called_once_with(db, "task")
+
+
+def test_technical_phase_event_does_not_publish_sql_or_tool_arguments():
+    row = {
+        "seq": 9,
+        "body": json.dumps(
+            {
+                "taskId": "task",
+                "status": "running",
+                "phase": "query",
+                "message": "正在查询数据",
+                "detail": "查询已进入执行阶段，结果尚未返回。",
+                "serverTime": 60,
+                "phaseStartedAt": 60,
+                "sql": "SELECT password FROM users",
+                "arguments": {"password": "secret"},
+            }
+        ),
+    }
+
+    event = public_event(row, "session")
+
+    assert event["type"] == "task.updated" and event["phase"] == "query"
+    assert "sql" not in event and "arguments" not in event
+    assert "SELECT" not in json.dumps(event) and "secret" not in json.dumps(event)
 
 
 def test_scheduler_reports_blockers_and_refreshes_only_changed_reasons():
     store = object.__new__(Store)
     store.settings = SimpleNamespace(max_active=1)
     db = Mock()
-    rows = [dict(id=i, owner="a", session=s, status="queued", previous=None)
-            for i, s in (("a", "one"), ("b", "one"), ("c", "two"))]
+    rows = [
+        dict(id=i, owner="a", session=s, status="queued", previous=None)
+        for i, s in (("a", "one"), ("b", "one"), ("c", "two"))
+    ]
     db.exec_driver_sql.return_value.mappings.return_value.all.return_value = rows
     changes = []
 
@@ -66,10 +182,13 @@ def test_model_wait_reports_the_current_work_instead_of_previous_tool():
     assert phases == ["model", "model", "model"]
 
 
-@pytest.mark.parametrize(("sql", "code", "rule"), [
-    ("DELETE FROM a.orders", 400, "仅允许单条只读查询"),
-    ("SELECT id FROM a.private_orders", 403, "查询对象不在授权范围内，必须使用库名和表名"),
-])
+@pytest.mark.parametrize(
+    ("sql", "code", "rule"),
+    [
+        ("DELETE FROM a.orders", 400, "仅允许单条只读查询"),
+        ("SELECT id FROM a.private_orders", 403, "查询对象不在授权范围内，必须使用库名和表名"),
+    ],
+)
 def test_rejected_query_never_reports_execution_or_opens_connection(caplog, sql, code, rule):
     caplog.set_level("INFO", logger="server.report")
     phases = []
@@ -169,3 +288,76 @@ def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(in
             "closed",
             "rollback",
         ]
+
+
+def test_query_reports_parameter_binding_errors_as_correctable():
+    class Connection:
+        def exec_driver_sql(self, sql):
+            pass
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def execute(self, sql, parameters):
+            raise StatementError(
+                "missing bind",
+                str(sql),
+                parameters,
+                ValueError("A value is required for bind parameter 'area'"),
+            )
+
+    @contextmanager
+    def connect():
+        yield Connection()
+
+    query = object.__new__(QueryService)
+    query.settings = Settings(_env_file=None)
+    query.engine = SimpleNamespace(connect=connect)
+    with pytest.raises(Failure, match="bind parameter 'area'") as error:
+        query.execute(
+            "SELECT id FROM a.orders",
+            {},
+            SimpleNamespace(tables={"a": {"orders": ["id"]}}),
+            threading.Event(),
+            lambda phase: None,
+        )
+    assert error.value.code == 400
+
+
+def test_query_returns_the_database_error_reason_to_the_agent():
+    class Connection:
+        def exec_driver_sql(self, sql):
+            pass
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def execute(self, sql, parameters):
+            raise OperationalError(
+                str(sql),
+                parameters,
+                RuntimeError(1054, "Unknown column 'missing_field' in 'field list'"),
+            )
+
+    @contextmanager
+    def connect():
+        yield Connection()
+
+    query = object.__new__(QueryService)
+    query.settings = Settings(_env_file=None)
+    query.engine = SimpleNamespace(connect=connect)
+    with pytest.raises(Failure, match="Unknown column 'missing_field'") as error:
+        query.execute(
+            "SELECT id FROM a.orders",
+            {},
+            SimpleNamespace(tables={"a": {"orders": ["id"]}}),
+            threading.Event(),
+            lambda phase: None,
+        )
+    assert error.value.code == 400

@@ -1,7 +1,8 @@
 import asyncio
 import json
-from contextlib import contextmanager
-from threading import Event
+import sqlite3
+from contextlib import closing, contextmanager
+from threading import Event, Lock
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -12,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from server.api.app import create_app
 from server.config import Failure, Policy, Settings
 from server.security.auth import authenticate
+from server.tasks.store import Store, script_paths
 
 
 def test_validation_and_error_envelope_never_echo_input():
@@ -46,47 +48,242 @@ def test_validation_and_error_envelope_never_echo_input():
         assert response.status_code == response.json()["code"] == 400
         response = client.put("/api/reports/demo/active-version", json={"version": 0})
         assert response.status_code == response.json()["code"] == 400
+        publication = {"name": "统计", "version": 1, "expectedPublishedVersion": None}
+        for field, value in (("name", "  "), ("description", "长" * 201), ("source", "user")):
+            invalid = client.put("/api/reports/demo/publication", json=publication | {field: value})
+            assert invalid.status_code == invalid.json()["code"] == 400
+            assert invalid.json()["data"]["fields"][0]["field"] == "body." + field
         assert client.get("/missing").json() == {"code": 404, "message": "资源不存在", "data": None}
         assert client.get("/").status_code == 200
         assert client.get("/assets/app.js").status_code == 200
 
 
-def test_versioned_report_and_download_allow_only_the_embedded_scripts():
-    import base64
-    import hashlib
-    import re
+def test_report_without_filters_executes_saved_sql_for_every_read(tmp_path):
+    settings = Settings(_env_file=None, report_dir=tmp_path)
+    store = Store.__new__(Store)
+    store.settings = settings
+    sql = "SELECT port FROM main.visits"
+    dataset = dict(
+        datasetId="k",
+        dialect="mysql",
+        queryVersion=3,
+        scriptPath=store.save_script(sql, sql=True),
+        columns={"port": "string"},
+        rows=[{"port": "归档值"}],
+        parameters={},
+        filters={},
+        timeBounds=[],
+        returnedRows=1,
+        truncated=False,
+        generatedAt="2026-11-19T08:00:00Z",
+    )
+    definition = dict(dataset=dataset, blocks=[{"kind": "table"}])
+    store.report_snapshot = lambda *args, version: {"version": 2, "definition": json.dumps(definition)}
+    policy = Policy(policy_version="1", tables={"main": {"visits": ["port"]}}, download=True)
+    business = tmp_path / "ports.db"
+    with closing(sqlite3.connect(business)) as db, db:
+        db.execute("CREATE TABLE visits(port TEXT)")
+        db.execute("INSERT INTO visits VALUES ('西港')")
 
-    from server.reports.service import render
+    def execute(statement, bindings, current, _cancelled, _progress, tables):
+        assert current == policy and tables == current.tables
+        with closing(sqlite3.connect(business)) as db:
+            rows = [{"port": port} for (port,) in db.execute(statement, bindings)]
+        return dict(
+            columns=dataset["columns"],
+            rows=rows,
+            returnedRows=len(rows),
+            truncated=False,
+            generatedAt="2026-11-21T08:00:00Z",
+        )
 
-    dataset = dict(columns={"地区": "string", "数量": "integer"}, rows=[{"地区": "西港", "数量": 7}],
-                   returnedRows=1, truncated=False, generatedAt="2026-11-19T08:00:00Z")
-    html = render(dataset, [dict(kind="pie", x="地区", y="数量")], "demo", 2,
-                  filter_options={"datasets": [], "timeRange": "fixed", "dateFormat": "original"})
-
-    def report(report_id, owner, policy, *, version):
-        assert (report_id, owner, version) == ("demo", "alice", 2)
-        return {"version": 2, "html": html}
-
-    app = create_app(Settings(_env_file=None), store=SimpleNamespace(report=report))
-    app.dependency_overrides[authenticate] = lambda: ("alice", Policy(policy_version="1", download=True))
+    app = create_app(settings, store)
+    app.dependency_overrides[authenticate] = lambda: ("alice", policy)
     with TestClient(app) as client:
-        view = client.get("/reports/demo?v=2")
-        download = client.get("/api/reports/demo/download?v=2")
-        assert view.status_code == download.status_code == 200
-        assert view.text == download.text == html
-        policy = view.headers["content-security-policy"]
-        assert "sandbox allow-scripts;" in policy and "allow-same-origin" not in policy
-        allowed = next(rule for rule in policy.split("; ") if rule.startswith("script-src ")).split()[1:]
-        assert allowed[:6] == ["'sha256-rRsUt5pCjyn7b0GzMqZnCBiUIPUoeg9hIwDrV+qn7SA='",
-                               "'sha256-cFo38yT0FanqcRUFIiQgrQg2X94Ty7Y7fqQirdGXmWI='",
-                               "'sha256-pgdfQy564R6rLBZbGPtBdoDXD4SQ5thfD4rh/CzjNec='",
-                               "'sha256-2h/pQomZNWkXfJUv0OFlt6i+4rP0249hG2/tEL8rz8U='",
-                               "'sha256-E9IkZpagO6GTVRvW80xFyZaj54SaiNKPVAKBpe6YTaY='",
-                               "'sha256-pFKM5ZkcdX+9OWkM/rQaCUJN6u7wP49W3cUVNI1oe9k='"]
-        assert allowed[6:] == [
-            "'sha256-" + base64.b64encode(hashlib.sha256(script.encode()).digest()).decode() + "'"
-            for script in re.findall(r"<script>(.*?)</script>", html, re.S)
-        ]
+        app.state.choice_query = SimpleNamespace(
+            authorized_tables=lambda *_: policy.tables, execute=execute, engine=SimpleNamespace(dispose=lambda: None)
+        )
+        base = "/api/reports/demo"
+        first = client.get(base + "/data").json()["data"]
+        assert not first["filters"]["datasets"] and first["datasets"]["k"]["rows"] == [{"port": "西港"}]
+        with closing(sqlite3.connect(business)) as db, db:
+            db.execute("UPDATE visits SET port='东港'")
+        download = client.get(base + "/download?v=2")
+        assert download.headers["Content-Disposition"].endswith('v2.json"')
+        for response in (
+            client.get(base + "/data"),
+            client.post(base + "/data", json={}),
+            client.get("/reports/demo?v=2"),
+            client.get(base + "/view?v=2"),
+            download,
+        ):
+            assert response.status_code == response.json()["code"] == 200
+            page = response.json()["data"]
+            assert page["version"] == 2 and page["datasets"]["k"]["rows"] == [{"port": "东港"}]
+        store.report_path(dataset["scriptPath"]).unlink()
+        failed = client.get(base + "/data")
+        assert failed.status_code == failed.json()["code"] == 500 and failed.json()["data"] is None
+        definition.clear()
+        assert client.get("/reports/demo?v=2").status_code == 409
+
+
+def test_live_report_queries_multiple_datasets_in_parallel(tmp_path):
+    settings = Settings(_env_file=None, report_dir=tmp_path)
+    store = Store.__new__(Store)
+    store.settings = settings
+    datasets = {
+        "ports": dict(
+            datasetId="ports",
+            dialect="mysql",
+            queryVersion=3,
+            scriptPath=store.save_script("SELECT port FROM main.visits", sql=True),
+            columns={"port": "string"},
+            rows=[],
+            parameters={},
+            filters={},
+            timeBounds=[],
+            returnedRows=0,
+            truncated=False,
+            generatedAt="2026-11-19T08:00:00Z",
+        ),
+        "kinds": dict(
+            datasetId="kinds",
+            dialect="mysql",
+            queryVersion=3,
+            scriptPath=store.save_script("SELECT kind FROM main.visits", sql=True),
+            columns={"kind": "string"},
+            rows=[],
+            parameters={},
+            filters={},
+            timeBounds=[],
+            returnedRows=0,
+            truncated=False,
+            generatedAt="2026-11-19T08:00:00Z",
+        ),
+    }
+    definition = dict(
+        dataset=datasets["ports"],
+        datasets={"kinds": datasets["kinds"]},
+        blocks=[{"kind": "table"}, {"kind": "table", "datasetId": "kinds"}],
+        summary="本报表展示港口和船型明细。",
+    )
+    store.report_snapshot = lambda *args, version: {"version": 1, "definition": json.dumps(definition)}
+    policy = Policy(policy_version="1", tables={"main": {"visits": ["port", "kind"]}})
+    lock, both = Lock(), Event()
+    failure_mode = False
+    second_started, stopped = Event(), Event()
+    active = peak = 0
+
+    def execute(sql, params, current, cancelled, progress, tables):
+        nonlocal active, peak
+        field = "port" if "port" in sql else "kind"
+        if failure_mode:
+            if field == "kind":
+                second_started.set()
+                assert cancelled.wait(1)
+                stopped.set()
+                raise Failure("任务已停止", 409)
+            assert second_started.wait(1)
+            raise Failure("查询失败", 500)
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active == 2:
+                both.set()
+        assert both.wait(1)
+        with lock:
+            active -= 1
+        return dict(
+            columns=datasets[field + "s"]["columns"],
+            rows=[{field: "示例"}],
+            returnedRows=1,
+            truncated=False,
+            generatedAt="2026-11-22T08:00:00Z",
+        )
+
+    query = SimpleNamespace(
+        authorized_tables=lambda *_: policy.tables,
+        execute=execute,
+        engine=SimpleNamespace(dispose=lambda: None),
+    )
+    app = create_app(settings, store)
+    app.dependency_overrides[authenticate] = lambda: ("alice", policy)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        app.state.choice_query = query
+        result = client.get("/api/reports/demo/data?v=1").json()["data"]
+        failure_mode = True
+        failed = client.get("/api/reports/demo/data?v=1")
+    assert peak == 2
+    assert list(result["datasets"]) == ["ports", "kinds"]
+    assert result["summary"] == definition["summary"]
+    assert failed.status_code == failed.json()["code"] == 500
+    assert stopped.is_set()
+
+
+def test_live_report_limits_dataset_query_concurrency_to_twenty(tmp_path):
+    settings = Settings(_env_file=None, report_dir=tmp_path)
+    store = Store.__new__(Store)
+    store.settings = settings
+    datasets = {}
+    blocks = []
+    for index in range(21):
+        key = f"d{index}"
+        datasets[key] = dict(
+            datasetId=key,
+            dialect="mysql",
+            queryVersion=3,
+            scriptPath=store.save_script(f"SELECT {index} AS value FROM main.visits", sql=True),
+            columns={"value": "integer"},
+            rows=[],
+            parameters={},
+            filters={},
+            timeBounds=[],
+            returnedRows=0,
+            truncated=False,
+            generatedAt="2026-11-19T08:00:00Z",
+        )
+        blocks.append({"kind": "table", **({} if index == 0 else {"datasetId": key})})
+    definition = dict(
+        dataset=datasets["d0"],
+        datasets={key: value for key, value in datasets.items() if key != "d0"},
+        blocks=blocks,
+        summary="本报表展示多组业务数据。",
+    )
+    store.report_snapshot = lambda *args, version: {"version": 1, "definition": json.dumps(definition)}
+    policy = Policy(policy_version="1", tables={"main": {"visits": ["value"]}})
+    lock, release = Lock(), Event()
+    active = peak = 0
+
+    def execute(sql, params, current, cancelled, progress, tables):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active == 20:
+                release.set()
+        assert release.wait(1)
+        with lock:
+            active -= 1
+        return dict(
+            columns={"value": "integer"},
+            rows=[{"value": 1}],
+            returnedRows=1,
+            truncated=False,
+            generatedAt="2026-11-22T08:00:00Z",
+        )
+
+    query = SimpleNamespace(
+        authorized_tables=lambda *_: policy.tables,
+        execute=execute,
+        engine=SimpleNamespace(dispose=lambda: None),
+    )
+    app = create_app(settings, store)
+    app.dependency_overrides[authenticate] = lambda: ("alice", policy)
+    with TestClient(app) as client:
+        app.state.choice_query = query
+        result = client.get("/api/reports/demo/data?v=1").json()["data"]
+    assert peak == 20
+    assert list(result["datasets"]) == list(datasets)
 
 
 def test_filter_choices_uses_saved_query_and_search_binding(monkeypatch):
@@ -95,14 +292,21 @@ def test_filter_choices_uses_saved_query_and_search_binding(monkeypatch):
     policy = Policy(tables={"biz": {"ports": ["id", "name"]}}, policy_version="1")
     saved = {"sql": "SELECT id AS value, name AS label FROM biz.ports WHERE id >= :min_id", "parameters": {"min_id": 1}}
     dataset = dict(datasetId="k", filterLabels={"port": "港区"}, filterSources={"port": saved})
+
     def snapshot(report_id, owner, current, *, version):
         assert (report_id, owner, current, version) == ("r", "alice", policy, 3)
-        return {"version": version, "definition": json.dumps({"dataset": dataset})}
+        return {
+            "version": version,
+            "definition": json.dumps({"dataset": dataset, "filterLayout": {"controls": {"port": "select"}}}),
+        }
 
     def execute(sql, params, current, cancelled, *, authorized_tables):
         assert authorized_tables == policy.tables
-        assert current == policy and params == {"min_id": 1, "filter_search": "%西%"}
-        assert "LIMIT 50" in validate(sql, params, policy.tables)
+        assert current == policy
+        if "filter_search" not in params:
+            assert "LIMIT 50" not in validate(sql, params, policy.tables)
+            return {"rows": [{"value": i, "label": str(i)} for i in range(75)]}
+        assert params == {"min_id": 1, "filter_search": "%西%"} and "LIMIT 50" in validate(sql, params, policy.tables)
         return {"rows": [{"value": 12, "label": "西港"}]}
 
     store = SimpleNamespace(report_snapshot=snapshot)
@@ -114,6 +318,7 @@ def test_filter_choices_uses_saved_query_and_search_binding(monkeypatch):
         url = "/api/reports/r/filter-choices?v=3&datasetId=k"
         result = client.get(url, params={"v": 3, "datasetId": "k", "parameter": "port", "search": "西"})
         assert result.json() == {"code": 200, "message": "查询成功", "rows": [{"value": 12, "label": "西港"}]}
+        assert len(client.get(url + "&parameter=port").json()["rows"]) == 75
         assert client.get(url + "&parameter=unknown").status_code == 404
         assert client.get(url + "&parameter=port&search=" + "x" * 101).status_code == 400
 
@@ -128,33 +333,30 @@ def test_identity_comes_only_from_a_trusted_proxy_header():
     with TestClient(untrusted, raise_server_exceptions=False) as client:
         assert client.post("/api/login", json={}).status_code == 404
         assert client.post("/api/logout", json={}).status_code == 404
-        response = client.get("/api/identity", headers={"X-User-Id": "user-42"})
+        response = client.get("/api/identity", headers={"user_id": "user-42"})
         assert response.status_code == response.json()["code"] == 401
     trusted = create_app(settings("testclient"), store=object())
     with TestClient(trusted, raise_server_exceptions=False) as client:
         response = client.get("/api/identity")
         assert response.status_code == response.json()["code"] == 401
-        response = client.get("/api/identity", headers={"X-User-Id": "user-42"})
+        response = client.get("/api/identity", headers={"user_id": "user-42"})
         assert response.json() == {
             "code": 200,
             "message": "操作成功",
             "data": {"userId": "user-42", "canDownload": False},
         }
-        assert client.get("/api/identity", headers={"X-User-Id": "new-user"}).json()["data"]["userId"] == "new-user"
-        response = client.get("/api/reports/example/download", headers={"X-User-Id": "user-42"})
+        assert client.get("/api/identity", headers={"user_id": "new-user"}).json()["data"]["userId"] == "new-user"
+        response = client.get("/api/reports/example/download", headers={"user_id": "user-42"})
         assert response.status_code == response.json()["code"] == 401
 
 
-def test_local_proxy_uses_configured_user_for_headerless_requests():
-    settings = SimpleNamespace(
-        trusted_proxy_ips="127.0.0.1,testclient", local_user_id="11", policy=lambda: Policy(policy_version="1")
-    )
+def test_local_proxy_requires_user_id_header():
+    settings = SimpleNamespace(trusted_proxy_ips="127.0.0.1", policy=lambda: Policy(policy_version="1"))
     app = create_app(settings, store=object())
     with TestClient(app, client=("127.0.0.1", 39000)) as client:
-        assert client.get("/api/identity").json()["data"]["userId"] == "11"
-        assert client.get("/api/identity", headers={"X-User-Id": "alice"}).json()["data"]["userId"] == "alice"
-    with TestClient(app) as client:
         assert client.get("/api/identity").status_code == 401
+        assert client.get("/api/identity", headers={"X-User-Id": "alice"}).status_code == 401
+        assert client.get("/api/identity", headers={"user_id": "alice"}).json()["data"]["userId"] == "alice"
 
 
 @pytest.mark.parametrize("error", [Failure("数据库暂不可用", 503), SQLAlchemyError(), RuntimeError()])
@@ -165,10 +367,53 @@ def test_server_failures_return_500(error):
     store = SimpleNamespace(move_report=unavailable)
     settings = SimpleNamespace(trusted_proxy_ips="testclient", policy=lambda: Policy(policy_version="1"))
     with TestClient(create_app(settings, store=store), raise_server_exceptions=False) as client:
-        response = client.put("/api/reports/demo/category", headers={"X-User-Id": "alice"},
-                              json={"categoryId": "a" * 32})
+        response = client.put("/api/reports/demo/category", headers={"user_id": "alice"}, json={"categoryId": "a" * 32})
     assert response.status_code == response.json()["code"] == 500
     assert response.json()["data"] is None
+
+
+def test_delete_report_uses_identity_and_returns_empty_success():
+    policy = Policy(policy_version="1")
+    deleted = []
+    store = SimpleNamespace(remove_report=lambda *args: deleted.append(args))
+    settings = SimpleNamespace(trusted_proxy_ips="testclient", policy=lambda: policy)
+    with TestClient(create_app(settings, store=store)) as client:
+        response = client.delete("/api/reports/report-1", headers={"user_id": "alice"})
+    assert response.json() == {"code": 200, "message": "删除成功", "data": None}
+    assert deleted == [("report-1", "alice", policy)]
+
+
+def test_script_paths_finds_only_valid_nested_script_references():
+    valid = "scripts/" + "a" * 64 + ".sql"
+    value = {"dataset": {"scriptPath": valid}, "nested": [{"scriptPath": "../secret.sql"}]}
+    assert list(script_paths(value)) == [valid]
+
+
+def test_active_report_tasks_can_be_discovered_without_a_task_id():
+    policy = Policy(policy_version="1")
+    queries = []
+    row = dict(
+        taskId="queued-task",
+        kind="generate",
+        status="waiting_input",
+        createdAt=0,
+        categoryId="category-1",
+        reportId=None,
+        baseVersion=None,
+        instruction="统计报警",
+    )
+
+    def active_report_tasks(*args):
+        queries.append(args)
+        return [row]
+
+    settings = SimpleNamespace(trusted_proxy_ips="testclient", policy=lambda: policy, time_zone=ZoneInfo("UTC"))
+    with TestClient(create_app(settings, store=SimpleNamespace(active_report_tasks=active_report_tasks))) as client:
+        assert client.get("/api/report-tasks").status_code == 401
+        result = client.get("/api/report-tasks", headers={"user_id": "alice"})
+    assert result.status_code == result.json()["code"] == 200
+    assert result.json()["rows"] == [dict(row, createdAt="1970-01-01 00:00:00", createdAtEpoch=0)]
+    assert queries == [("alice", policy)]
 
 
 def test_report_creation_returns_the_server_session_id(monkeypatch):
@@ -192,7 +437,7 @@ def test_report_creation_returns_the_server_session_id(monkeypatch):
     )
     with TestClient(app) as client:
         result = client.post(
-            "/api/report-tasks", headers={"X-User-Id": "alice"}, json=dict(payload, idempotencyKey="abcdefgh")
+            "/api/report-tasks", headers={"user_id": "alice"}, json=dict(payload, idempotencyKey="abcdefgh")
         )
     assert result.status_code == result.json()["code"] == 200
     assert result.json()["data"] == dict(
@@ -205,7 +450,8 @@ def test_report_creation_returns_the_server_session_id(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["live", "snapshot", "resume_after_completion"])
-async def test_report_sse_delivers_conversation_and_published_html(mode):
+@pytest.mark.parametrize("event_version", [1, 2])
+async def test_report_sse_delivers_conversation_and_published_version(mode, event_version):
     sent_question = Event()
     if mode != "live":
         sent_question.set()
@@ -230,15 +476,65 @@ async def test_report_sse_delivers_conversation_and_published_html(mode):
         reportId="report",
         version=2,
     )
-    html = '<!doctype html>\n<p lang="zh-CN">第二版报表</p>\n'
+    from server.reports.service import public_snapshot
+
+    definition = dict(
+        dataset=dict(
+            datasetId="d",
+            dialect="mysql",
+            queryVersion=1,
+            sql="SELECT region",
+            parameters={},
+            columns={"地区": "string"},
+            rows=[],
+            returnedRows=0,
+            truncated=False,
+            generatedAt="2026-11-19T08:00:00Z",
+        ),
+        blocks=[{"kind": "table"}],
+        summary="本报表展示告警地区明细。",
+    )
+    fresh = definition["dataset"] | {"returnedRows": 1, "rows": [{"地区": "西港"}]}
+    expected = definition | {"dataset": fresh}
+    snapshot = public_snapshot(expected, "report", 2, ZoneInfo("Asia/Shanghai"))
     report_reads = []
+    activity = dict(activityId="probe", kind="query", title="统计", attempt=1, status="succeeded", returnedRows=2)
+    model_metrics = dict(
+        call=2,
+        state="streaming",
+        inputTokens=1800,
+        outputTokens=320,
+        tokensPerSecond=42.7,
+        elapsedSeconds=7.5,
+        firstChunkMs=680,
+        updatedAt=60,
+    )
+    v2_records = [
+        dict(item, phase=item["status"], serverTime=60, eventId=item["eventId"] * 3)
+        for item in (queued, waiting, resumed, completed)
+    ]
+    v2_records.insert(3, dict(type="activity.updated", activity=activity, serverTime=60, taskId="task", eventId=10))
+    v2_records.insert(4, dict(type="message.upserted", item=answer, serverTime=60, taskId="task", eventId=11))
 
     class Store:
-        task = staticmethod(lambda *_: completed if sent_question.is_set() else waiting)
+        def task(self, task_id, owner, current_policy, version=1):
+            state = completed if sent_question.is_set() else waiting
+            state = dict(state, phase=state["status"], modelMetrics=model_metrics)
+            if event_version == 2:
+                state = dict(state, eventId=state["eventId"] * 3)
+            if version == 2:
+                state.update(
+                    schemaVersion=2,
+                    activities=[activity] if sent_question.is_set() else [],
+                    messages=[answer] if sent_question.is_set() else [question],
+                )
+                if state["status"] == "completed":
+                    state["result"] = {"reportId": "report", "version": 2}
+            return state
 
-        def report(self, report_id, owner, policy, *, version=None):
+        def report_snapshot(self, report_id, owner, policy, *, version=None):
             report_reads.append((report_id, owner, policy.policy_version, version))
-            return {"html": html}
+            return {"version": 2, "definition": json.dumps(definition)}
 
         @contextmanager
         def db(self, write=False):
@@ -249,6 +545,8 @@ async def test_report_sse_delivers_conversation_and_published_html(mode):
                 return SimpleNamespace(scalar_one=lambda: 0)
             if sql.startswith("SELECT seq"):
                 available = [queued, waiting, resumed, completed] if sent_question.is_set() else [queued, waiting]
+                if event_version == 2:
+                    available = v2_records if sent_question.is_set() else v2_records[:2]
                 rows = [
                     dict(seq=item["eventId"], body=json.dumps(item))
                     for item in available
@@ -259,9 +557,10 @@ async def test_report_sse_delivers_conversation_and_published_html(mode):
     policy = Policy(policy_version="1")
     app = create_app(SimpleNamespace(trusted_proxy_ips="testclient", policy=lambda: policy))
     app.state.store = Store()
-    headers = [(b"x-user-id", b"alice")]
+    app.state.choice_query = SimpleNamespace(execute=lambda *_: fresh)
+    headers = [(b"user_id", b"alice")]
     if mode != "snapshot":
-        headers.append((b"last-event-id", b"0" if mode == "live" else b"4"))
+        headers.append((b"last-event-id", b"0" if mode == "live" else b"12" if event_version == 2 else b"4"))
     scope = dict(
         type="http",
         asgi={"version": "3.0", "spec_version": "2.4"},
@@ -269,7 +568,7 @@ async def test_report_sse_delivers_conversation_and_published_html(mode):
         method="GET",
         scheme="http",
         path="/api/report-tasks/task/events",
-        query_string=b"cursor=99" if mode == "live" else b"",
+        query_string=f"eventVersion={event_version}".encode() + (b"&cursor=99" if mode == "live" else b""),
         root_path="",
         headers=headers,
         client=("testclient", 1),
@@ -288,15 +587,32 @@ async def test_report_sse_delivers_conversation_and_published_html(mode):
         lines = message["body"].decode().splitlines()
         frame = dict(line.split(": ", 1) for line in lines if line)
         frames.append(frame)
-        if frame.get("id") == "2":
+        if frame.get("id") == ("6" if event_version == 2 else "2"):
             assert message["more_body"]
             sent_question.set()
 
     await asyncio.wait_for(app(scope, received.get, send), timeout=5)
-    assert report_reads == [("report", "alice", "1", 2)]
     data = [json.loads(frame["data"])["data"] for frame in frames]
     assert {item["sessionId"] for item in data} == {"server-session"}
-    assert [item["html"] for item in data if "html" in item] == [html]
+    if mode == "live":
+        heartbeat = next(item for frame, item in zip(frames, data) if frame["event"] == "heartbeat")
+        assert heartbeat["phase"] == "waiting_input" and heartbeat["modelMetrics"] == model_metrics
+    if event_version == 2:
+        assert report_reads == [] and all("report" not in item for item in data)
+        assert frames[-1]["event"] == "snapshot" and data[-1]["result"] == {"reportId": "report", "version": 2}
+        assert data[-1]["activities"] == [activity] and data[-1]["messages"] == [answer]
+        if mode == "live":
+            deltas = [item for item in data if "type" in item]
+            assert [item["eventId"] for item in deltas] == [3, 6, 9, 10, 11, 12]
+            assert deltas[3]["type"] == "activity.updated" and deltas[3]["activity"] == activity
+            assert deltas[4]["type"] == "message.upserted" and deltas[4]["item"] == answer
+            assert deltas[-1]["result"] == data[-1]["result"]
+        else:
+            assert len(frames) == 1
+        return
+    assert report_reads == [("report", "alice", "1", 2)]
+    assert [item["report"] for item in data if "report" in item] == [snapshot]
+    assert all("html" not in item for item in data)
     assert [item["reportUrl"] for item in data if "reportUrl" in item] == ["/reports/report?v=2"]
     if mode != "live":
         assert [(item.get("id"), item["event"]) for item in frames] == [("4", "snapshot")]
@@ -309,7 +625,7 @@ async def test_report_sse_delivers_conversation_and_published_html(mode):
         ("4", "progress"),
         ("4", "snapshot"),
     ]
-    assert data[4]["html"] == html and "html" not in data[5]
+    assert data[4]["report"] == snapshot and "report" not in data[5]
     assert [item["conversationMessage"] for item in data if "conversationMessage" in item] == [
         instruction,
         question,

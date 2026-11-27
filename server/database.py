@@ -4,7 +4,7 @@ from sqlalchemy.engine import make_url
 from .config import Failure
 
 
-def mysql_engine(url, size=2):
+def mysql_engine(url, size=2, *, pool_timeout=5):
     parsed = make_url(url)
     if parsed.drivername != "mysql+pymysql" or not parsed.database:
         raise Failure("请配置 MySQL 数据库连接", 503)
@@ -12,7 +12,7 @@ def mysql_engine(url, size=2):
         url,
         pool_size=size,
         max_overflow=0,
-        pool_timeout=5,
+        pool_timeout=pool_timeout,
         pool_recycle=300,
         pool_pre_ping=True,
         hide_parameters=True,

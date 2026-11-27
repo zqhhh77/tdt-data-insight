@@ -26,7 +26,9 @@ def operation(name, **fields):
     except BaseException as error:
         reason = error.phase if isinstance(error, Failure) else type(error).__name__
         details = " ".join(f"{k}={v}" for k, v in result.items())
-        logger.warning("%s 中止 reason=%s elapsedMs=%.0f %s", label, reason, (time.monotonic() - started) * 1000, details)
+        logger.warning(
+            "%s 中止 reason=%s elapsedMs=%.0f %s", label, reason, (time.monotonic() - started) * 1000, details
+        )
         raise
     else:
         details = " ".join(f"{k}={v}" for k, v in result.items())

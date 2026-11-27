@@ -36,9 +36,7 @@ def authenticate(request: Request):
     trusted = {item.strip() for item in settings.trusted_proxy_ips.split(",") if item.strip()}
     if peer not in trusted:
         raise Failure("身份来源不可信", 403)
-    user_id = request.headers.get("x-user-id", "").strip()
-    if not user_id and peer in {"127.0.0.1", "::1"}:
-        user_id = getattr(settings, "local_user_id", "")
+    user_id = request.headers.get("user_id", "").strip()
     if not re.fullmatch(r"[\w.@:-]{1,80}", user_id):
         raise Failure("缺少有效的用户身份", 401)
     policy = settings.policy()

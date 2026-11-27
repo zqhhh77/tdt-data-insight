@@ -31,10 +31,14 @@ class MetadataEngine:
         engine = self
 
         class Connection:
+            def exec_driver_sql(self, statement, parameters):
+                assert statement == "HELP %s"
+                return SimpleNamespace(all=lambda: [(parameters[0], "LOAD_FILE", "N"), (parameters[0], "ABS", "N")])
+
             def execute(self, statement, parameters):
                 sql = str(statement)
                 engine.calls.append((sql, parameters))
-                rows = engine.rows if "TABLE_NAME,COLUMN_NAME" in sql else engine.exact_rows
+                rows = engine.rows if "prefix" in parameters else engine.exact_rows
                 return SimpleNamespace(all=lambda: rows)
 
         yield Connection()
@@ -43,6 +47,7 @@ class MetadataEngine:
 def service(rows, exact_rows=None):
     query = object.__new__(QueryService)
     query.settings = Settings(_env_file=None)
+    query.native_functions = None
     query.engine = MetadataEngine(rows, exact_rows)
     return query
 
@@ -115,7 +120,7 @@ def test_star_rule_discovers_all_visible_fields_without_per_column_configuration
 
 
 def test_star_rule_also_discovers_all_fields_for_exact_tables():
-    query = service([], [("id", "bigint"), ("payload", "json")])
+    query = service([], [("vessel", "id", "bigint"), ("vessel", "payload", "json")])
     configured = policy(tables={"tracking": {"vessel": "*"}}, table_families={})
     assert query.authorized_tables(configured, threading.Event()) == {
         "tracking": {"vessel": {"id": "bigint", "payload": "json"}}
@@ -141,7 +146,7 @@ def test_exact_table_rule_overrides_family_columns_for_same_table():
             ("track_list202409", "id", "bigint"),
             ("track_list202409", "recorded_at", "datetime"),
         ],
-        [("id", "bigint"), ("recorded_at", "datetime")],
+        [("track_list202409", "id", "bigint"), ("track_list202409", "recorded_at", "datetime")],
     )
     configured = policy(tables={"tracking": {"track_list202409": ["id"]}})
     # The fake returns rows for both metadata queries. Exact metadata only consumes configured columns.
@@ -149,7 +154,8 @@ def test_exact_table_rule_overrides_family_columns_for_same_table():
     assert tables["tracking"]["track_list202409"] == {"id": "bigint"}
     metadata = query.model_metadata({"tables": tables}, configured)
     assert metadata["tables"] == tables and metadata["tableFamilies"] == {}
-    assert "COUNT" in metadata["allowedFunctions"] and "GROUP_CONCAT" not in metadata["allowedFunctions"]
+    assert {"COUNT", "GROUP_CONCAT"} <= set(metadata["allowedFunctions"])
+    assert "LOAD_FILE" not in query.native_functions
 
 
 @pytest.mark.parametrize(
@@ -172,7 +178,13 @@ def test_empty_family_configuration_keeps_existing_policy_fingerprint():
         policy_version="1",
         tables={"a": {"orders": ["id"]}},
     )
-    previous = configured.model_dump(exclude={"table_families"})
+    previous = {
+        "policy_version": "1",
+        "tables": {"a": {"orders": ["id"]}},
+        "download": False,
+        "model_data_allowed": False,
+        "context": "",
+    }
     assert configured.fingerprint() == hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()
 
 

@@ -46,12 +46,13 @@ async (page) => {
     if (url.pathname.startsWith("/assets/")) return route.fulfill({response: await route.fetch({url: root + url.pathname.replace("/assets/", "/")})});
     if (url.pathname === "/api/identity") body = envelope({userId: "测试用户", canDownload: true});
     else if (url.pathname === "/api/report-categories") body = {code: 200, message: "查询成功", rows: [{name: "测试", categoryId: "c".repeat(32)}]};
-    else if (url.pathname.endsWith("/refresh-options")) {
+    else if (url.pathname.endsWith("/view")) {
       const version = Number(url.searchParams.get("v"));
       const port = version === 1 ? "东港" : "西港";
-      body = envelope({version, timeRange: "fixed", datasets: ["port", "harbour"].map(name => ({
-        datasetId: name + version, labels: {[name]: "港区"}, parameters: {[name]: port}, timeBounds: []
-      }))});
+      body = envelope({schemaVersion: 1, reportId: "demo", version, blocks: [], datasets: {},
+        filters: {timeRange: "fixed", datasets: ["detail", "summary"].map(id => ({
+          datasetId: id + version, labels: {port: "港区"}, parameters: {port}, timeBounds: [], choiceParameters: []
+        }))}});
     }
     else if (url.pathname === "/api/reports") body = {code: 200, message: "查询成功", rows: []};
     else if (url.pathname === "/api/report-tasks" && method === "POST") {
@@ -60,8 +61,8 @@ async (page) => {
     } else if (url.pathname.endsWith("/refresh")) {
       const request = route.request().postDataJSON();
       assert.equal(request.baseVersion, 1);
-      assert.equal(request.filters.port1.port, "西港");
-      assert.equal(request.filters.harbour1.harbour, "西港");
+      assert.equal(request.filters.detail1.port, "西港");
+      assert.equal(request.filters.summary1.port, "西港");
       taskNumber++; records = [];
       transition("queued", "queued"); body = envelope(state);
     } else if (url.pathname.endsWith("/cancel")) {
@@ -142,21 +143,21 @@ async (page) => {
   assert.equal(await page.locator("#timeline li").count(), 20);
   await send("render"); await send("publish");
   await send("completed", "completed", {reportId: "demo", version: 1});
-  await page.waitForFunction(() => document.querySelector("#preview").getAttribute("src") === "/reports/demo?v=1");
+  await page.locator('#report-view input[type="text"]').waitFor();
   await page.reload();
   await page.waitForFunction(() => document.querySelector("#phase").textContent === "报表已完成");
   assert.equal(await page.locator("#timeline li").count(), 20);
   await page.setViewportSize({width: 390, height: 844});
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false);
 
-  await page.locator("#filters input").fill("西港");
-  await page.locator("#refresh").click();
+  await page.locator('#report-view input[type="text"]').fill("西港");
+  await page.getByRole("button", {name: "应用筛选"}).click();
   await page.waitForFunction(() => document.querySelector("#phase").textContent.includes("排队"));
-  assert.equal(await page.locator("#preview").getAttribute("src"), "/reports/demo?v=1");
+  assert.equal(await page.locator("#version").innerText(), "版本 1");
   await send("completed", "completed", {reportId: "demo", version: 2});
-  await page.waitForFunction(() => document.querySelector("#filters input")?.value === "西港");
-  assert.equal(await page.locator("#preview").getAttribute("src"), "/reports/demo?v=2");
-  assert.equal(await page.locator("#download").getAttribute("href"), "/api/reports/demo/download?v=2");
+  await page.waitForFunction(() => document.querySelector('#report-view input[type="text"]')?.value === "西港");
+  assert.equal(await page.locator("#version").innerText(), "版本 2");
+  assert.equal(new URL(await page.locator("#download").getAttribute("href")).pathname, "/api/reports/demo/download");
 
   forbidden = true;
   await page.reload();

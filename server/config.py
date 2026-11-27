@@ -11,7 +11,24 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TIME_ZONE = ZoneInfo("Asia/Shanghai")
 DISPLAY_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+QUERY_CONCURRENCY = 20
 ColumnRule = list[str] | Literal["*"]
+
+
+class TableRelation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    column: str
+    target_table: str
+    target_column: str
+    description: str = ""
+    cardinality: str = ""
+
+
+class TableMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    description: str = ""
+    columns: dict[str, str] = Field(default_factory=dict)
+    relations: list[TableRelation] = Field(default_factory=list)
 
 
 class Policy(BaseModel):
@@ -22,6 +39,7 @@ class Policy(BaseModel):
     download: bool = False
     model_data_allowed: bool = False
     context: str = ""
+    table_metadata: dict[str, TableMetadata] = Field(default_factory=dict)
 
     @field_validator("tables", "table_families")
     @classmethod
@@ -41,8 +59,19 @@ class Policy(BaseModel):
                     raise ValueError("字段授权配置不合法")
         return databases
 
+    def catalog(self):
+        names = {
+            f"{db}.{name}"
+            for rules in (self.tables, self.table_families)
+            for db, entries in rules.items()
+            for name in entries
+        }
+        return {
+            name: self.table_metadata[name].description if name in self.table_metadata else "" for name in sorted(names)
+        }
+
     def fingerprint(self):
-        values = self.model_dump()
+        values = self.model_dump(exclude={"table_metadata"})
         if not values["table_families"]:
             del values["table_families"]
         return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
@@ -61,7 +90,6 @@ class Settings(BaseSettings):
     fast_single_query: bool = False
     adaptive_reasoning: bool = False
     trusted_proxy_ips: str = "127.0.0.1,::1"
-    local_user_id: str = Field(default="", max_length=80, pattern=r"^[\w.@:-]*$")
     time_zone: ZoneInfo = DEFAULT_TIME_ZONE
     max_queue: int = Field(32, ge=1, le=1000)
     max_active: int = Field(2, ge=1, le=16)

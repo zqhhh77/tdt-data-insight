@@ -13,6 +13,7 @@ TABLES = {"a": {"orders": ["id", "customer_id", "amount", "created_at"]}, "b": {
         "SELECT c.name, SUM(o.amount) AS total FROM a.orders o JOIN b.customers c ON o.customer_id=c.id GROUP BY c.name",
         "WITH totals AS (SELECT customer_id, SUM(amount) AS total FROM a.orders GROUP BY customer_id) SELECT t.total,c.name FROM totals t JOIN b.customers c ON t.customer_id=c.id",
         "SELECT COUNT(*) AS count FROM a.orders",
+        "SELECT QUARTER(created_at) AS q, WEEKDAY(created_at) AS wd, BIT_COUNT(id) AS bits FROM a.orders",
         "SELECT SQRT(ABS(amount)) AS magnitude, POWER(amount, 2) AS squared, SIGN(amount) AS sign_value, "
         "EXP(amount) AS exponential, LOG10(amount) AS base10, LN(amount) AS natural_log, "
         "GREATEST(amount, 0) AS positive, LEAST(amount, 0) AS negative FROM a.orders",
@@ -67,12 +68,15 @@ def test_star_expands_only_authorized_columns():
     assert "*" not in checked and "`name`" in checked and "password" not in checked
 
 
-def test_conditional_counts_allow_status_comparison_but_keep_text_out_of_results():
+def test_report_projections_accept_literals_and_bound_labels():
     sql = "SELECT COUNT(CASE WHEN name = '已处置' THEN 1 END), SUM(name = :status) FROM b.customers"
     assert validate(sql, {"status": "待处置"}, TABLES)
-    for result, binds in [("'固定文本'", {}), (":text", {"text": "固定文本"})]:
-        with pytest.raises(Failure):
-            validate(f"SELECT CASE WHEN name = '已处置' THEN {result} END FROM b.customers", binds, TABLES)
+    assert validate(
+        "SELECT CASE WHEN amount < 12 THEN '不足12米' ELSE '12米及以上' END AS bucket FROM a.orders", {}, TABLES
+    )
+    assert validate("SELECT COALESCE(NULLIF(name, ''), '未分类') AS category FROM b.customers", {}, TABLES)
+    assert validate("SELECT CASE WHEN name = '已处置' THEN :text END FROM b.customers", {"text": "固定文本"}, TABLES)
+    assert validate("SELECT '固定文本' AS label, CONCAT('KPI: ', name) AS title FROM b.customers", {}, TABLES)
 
 
 def test_parameters():

@@ -24,14 +24,16 @@ CREATE TABLE IF NOT EXISTS report_categories (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 CREATE TABLE IF NOT EXISTS versions (
  report_id CHAR(32) COLLATE utf8mb4_bin NOT NULL, version INT NOT NULL, definition MEDIUMTEXT NOT NULL,
- html_path VARCHAR(255) NOT NULL, PRIMARY KEY(report_id,version)
+ PRIMARY KEY(report_id,version)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE IF NOT EXISTS reports (
  id CHAR(32) PRIMARY KEY, owner VARCHAR(80) NOT NULL,
  scope CHAR(64) NOT NULL, active_version INT NOT NULL, updated DOUBLE NOT NULL,
- category_id CHAR(32) NOT NULL,
+ category_id CHAR(32) NOT NULL, name VARCHAR(80) NULL, description VARCHAR(200) NOT NULL DEFAULT '',
+ published_version INT NULL,
  CONSTRAINT reports_category_fk FOREIGN KEY(owner,category_id) REFERENCES report_categories(owner,id),
- CONSTRAINT reports_active_version_fk FOREIGN KEY(id,active_version) REFERENCES versions(report_id,version)
+ CONSTRAINT reports_active_version_fk FOREIGN KEY(id,active_version) REFERENCES versions(report_id,version),
+ CONSTRAINT reports_published_version_fk FOREIGN KEY(id,published_version) REFERENCES versions(report_id,version)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 CREATE TABLE IF NOT EXISTS datasets (
  id CHAR(32) PRIMARY KEY, task_id CHAR(32) NOT NULL, definition MEDIUMTEXT NOT NULL,

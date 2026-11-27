@@ -1,0 +1,92 @@
+.report-grid { display: flex; flex-wrap: wrap; gap: 1rem; }
+.report-panel { min-width: 0; }
+.report-grid > .report-panel { flex: var(--span, 12) 1 calc((100% + 1rem) * var(--span, 12) / 12 - 1rem); margin: 0; }
+.span-1 { --span: 1; } .span-2 { --span: 2; } .span-3 { --span: 3; } .span-4 { --span: 4; }
+.span-5 { --span: 5; } .span-6 { --span: 6; } .span-7 { --span: 7; } .span-8 { --span: 8; }
+.span-9 { --span: 9; } .span-10 { --span: 10; } .span-11 { --span: 11; } .span-12 { --span: 12; }
+.report-summary { display: block; margin: .75rem 0 1rem; }
+.report-metric { display: block; font-size: 2rem; font-variant-numeric: tabular-nums; }
+.tone-normal { color: #13604d; } .tone-warning { color: #805600; } .tone-danger { color: #a22634; }
+@media (max-width: 820px) { .report-grid > .report-panel { flex-basis: 100%; } }
+.preview-host { margin: 0; height: 100dvh; display: flex; flex-direction: column; font: 14px/1.5 system-ui, sans-serif; }
+.preview-host p { margin: 0; padding: .5rem 1rem; color: #334956; }
+/* amis resolves component token aliases on :root and AMISCSSWrapper. Set the palette at those same boundaries. */
+:root:has(> body.report-screen), .report-screen .AMISCSSWrapper, .amis-scope .AMISCSSWrapper.screen-dashboard {
+  color-scheme: dark;
+  --colors-neutral-fill-11: #101e30;
+  --colors-neutral-fill-10: #14253a;
+  --colors-neutral-fill-9: #1d3546;
+  --colors-neutral-fill-8: #243f50;
+  --colors-neutral-fill-7: #304e60;
+  --colors-neutral-fill-6: #456072;
+  --colors-neutral-fill-12: #193d47;
+  --colors-neutral-text-1: #f1f7fa;
+  --colors-neutral-text-2: #dce9f2;
+  --colors-neutral-text-3: #cfdee8;
+  --colors-neutral-text-4: #bfd1dc;
+  --colors-neutral-text-5: #a7becc;
+  --colors-neutral-text-6: #8fa6b5;
+  --colors-neutral-line-9: #2b4152;
+  --colors-neutral-line-8: #304657;
+  --colors-neutral-line-7: #415e70;
+  --colors-neutral-line-6: #557486;
+  --colors-brand-3: #17675e;
+  --colors-brand-4: #18786b;
+  --colors-brand-5: #19796b;
+  --colors-brand-6: #269081;
+  --colors-brand-8: #32685f;
+  --colors-brand-9: #234e4c;
+  --colors-brand-10: #1c4245;
+  --colors-link-5: #80ddcd;
+  --Table-onHover-bg-rgb: 28, 66, 69;
+}
+.report-screen, .screen-dashboard { background: #091421; }
+.report-screen #preview-status { color: #c7dbe8; }
+.report-screen #preview-status:empty { display: none; }
+.screen-dashboard { container-type: inline-size; min-height: 100dvh; color: #dce9f2; font-family: Barlow, "Microsoft YaHei", system-ui, sans-serif; }
+.screen-dashboard .cxd-Page-body {
+  display: flex; flex-direction: column; gap: 12px; padding: clamp(12px, 1.25vw, 24px);
+  background: linear-gradient(170deg, #0d1928, #091320 70%);
+}
+.screen-dashboard .screen-heading {
+  display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; padding: 0;
+}
+.screen-heading .screen-title { margin-right: auto; padding-left: 10px; border-left: 3px solid #40c8ff; color: #f1f7fa; font-size: clamp(22px, 1.7vw, 32px); line-height: 1.05; font-weight: 700; }
+.screen-heading .screen-version { color: #a5bac9; font-size: 13px; font-variant-numeric: tabular-nums; }
+.screen-heading .cxd-Button { background: #101f30; border: 1px solid #31495e; color: #c5def2; border-radius: 5px; }
+.screen-dashboard .report-summary { margin: 0; font-size: 14px; line-height: 1.55; color: #abc2d7; }
+.screen-dashboard .screen-metrics, .screen-dashboard .screen-charts { display: flex; flex-wrap: wrap; gap: 12px; padding: 0; }
+.screen-dashboard .report-panel {
+  margin: 0; border: 1px solid #20364c; border-radius: 8px; box-shadow: none; background: linear-gradient(130deg,#111f31,#0c1725);
+}
+.screen-dashboard .report-panel > .cxd-Panel-heading { background: transparent; border: 0; padding: 14px 18px 0; }
+.screen-dashboard .report-panel .cxd-Panel-title { color: #e4eff6; font-size: clamp(15px, 1vw, 20px); font-weight: 600; line-height: 1.4; }
+.screen-dashboard .report-panel > .cxd-Panel-body { padding: 8px 14px 13px; color: #b9cddb; }
+.screen-dashboard .screen-metrics > .report-panel {
+  flex: 1 1 max(185px, calc((100% - 60px) / 6)); border-left: 2px solid #37b7f3;
+  background: radial-gradient(ellipse 90px 65px at 98% 8%, #19354a 0%, transparent 90%), linear-gradient(115deg,#15273d,#0e1929);
+}
+.screen-dashboard .screen-metrics .cxd-Panel-title { font-size: 15px; color: #c3d4df; }
+.screen-dashboard .screen-metrics .cxd-Panel-body { padding: 4px 18px 12px; }
+.screen-dashboard .report-metric { color: #f5faff; font-size: clamp(30px, 2.1vw, 46px); font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; }
+.screen-metric-unit { margin-left: 6px; color: #afc5d8; font-size: 14px; }
+.report-metric-note { display: block; }
+.screen-dashboard .report-metric-note { margin-top: 4px; color: #70d9df; font-size: 13px; }
+.screen-dashboard :is(.screen-lead,.screen-charts,.screen-detail) .cxd-Panel-title { padding-left: 9px; border-left: 3px solid #40c8ff; line-height: 1.15; }
+.screen-dashboard .screen-detail .cxd-Panel-body { max-height: clamp(210px, 28vh, 320px); overflow: auto; }
+.screen-dashboard .screen-detail .cxd-Table-table :is(th,td) { padding: 7px 12px; border-width: 0 0 1px; font-variant-numeric: tabular-nums; }
+.screen-dashboard .screen-detail :is(.tone-normal,.tone-warning,.tone-danger) { padding: 1px 7px; border: 1px solid currentColor; border-radius: 4px; }
+.screen-charts > .report-panel { flex: 1 1 100%; }
+@container (min-width: 820px) {
+  .screen-charts > .report-panel { flex-basis: calc((100% - 12px) / 2); }
+}
+@container (min-width: 1500px) {
+  .screen-charts > .report-panel { flex-basis: calc((100% - 24px) / 3); }
+  /* Keep the last four charts in two pairs on wide displays. */
+  .screen-charts:has(> :last-child:nth-child(3n + 1)) > :nth-last-child(-n + 4) { flex-basis: calc((100% - 12px) / 2); }
+}
+.screen-dashboard .cxd-Collapse { margin: 0; border: 1px solid #304657; border-radius: 6px; overflow: hidden; }
+.screen-dashboard .cxd-Collapse-header { background: #142736; color: #dae8f0; }
+.screen-dashboard .tone-normal { color: #8af1d9; }
+.screen-dashboard .tone-warning { color: #f6c577; }
+.screen-dashboard .tone-danger { color: #ffa2a0; }

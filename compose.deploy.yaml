@@ -1,0 +1,5 @@
+services:
+  api:
+    image: ${TDT_IMAGE:?请设置已发布的 GHCR 镜像地址}
+  worker:
+    image: ${TDT_IMAGE:?请设置已发布的 GHCR 镜像地址}

@@ -11,20 +11,20 @@ from sqlalchemy.exc import DBAPIError
 from server.agent.runtime import Runtime
 from server.api.app import create_app
 from server.config import Failure
-from server.reports.service import ReportService
+from server.reports.service import ReportService, public_snapshot
+from server.tasks.store import query_activity
 from server.tasks.worker import execute
 
 pytestmark = pytest.mark.mysql
 
 
 def script_args(sql):
-    return dict(script=f"def build_query(filters, available_tables):\n    return {{'sql': {sql!r}, 'parameters': {{}}}}",
-                filters={}, trials=[])
+    return dict(sql=sql, filters={}, trials=[])
 
 
 def submit_generation(store, policy, owner, instruction, key, category_id=None):
     if category_id is None:
-        categories = store.categories(owner)
+        categories = store.categories()
         category_id = (categories[0] if categories else store.save_category(owner, "测试类别"))["categoryId"]
     return store.submit(owner, policy, "generate", {"instruction": instruction, "categoryId": category_id}, key)
 
@@ -67,10 +67,9 @@ def test_mysql_cross_database_readonly_and_precision(mysql_env):
     assert snapshot["history"][0]["phase"] == "queued"
     assert "sql" not in json.dumps(snapshot)
     assert data["rows"] == [{"name": "A", "total": "32.34"}, {"name": "B", "total": "7.66"}]
-    saved = store.report(report["reportId"], "alice", policy)
-    html = saved["html"]
-    assert "32.34" in html and "SELECT" not in html and settings.mysql_url.get_secret_value() not in html
-    assert store.report_path(saved["html_path"]).is_file()
+    saved = store.report_snapshot(report["reportId"], "alice", policy)
+    public = json.dumps(public_snapshot(json.loads(saved["definition"]), report["reportId"], 1, settings.time_zone))
+    assert "32.34" in public and "SELECT" not in public and settings.mysql_url.get_secret_value() not in public
     with store.db() as db:
         columns = {
             row[0]
@@ -79,31 +78,50 @@ def test_mysql_cross_database_readonly_and_precision(mysql_env):
                 "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='versions'"
             )
         }
-    assert "html_path" in columns and "html" not in columns
+    assert columns == {"version", "report_id", "definition"}
     with query.engine.connect() as conn:
         with pytest.raises(DBAPIError):
             conn.exec_driver_sql(f"DELETE FROM `{a}`.orders")
 
 
-def test_legacy_database_html_is_migrated_to_files(mysql_env):
+@pytest.mark.parametrize("cancel", [True, False])
+def test_activity_snapshot_closes_unfinished_queries_and_keeps_earlier_results(mysql_env, cancel):
     settings, store, *_ = mysql_env
-    report_id = "a" * 32
+    policy = settings.policy()
+    task = submit_generation(store, policy, "alice", "统计", "activities-key")
+    assert store.claim("test-worker")["id"] == task
+    first, second, third = [query_activity("同名查询", "batch") for _ in range(3)]
+    store.activities(task, first, second, third)
+    store.activities(task, first | {"status": "succeeded", "returnedRows": 1}, second | {"status": "running"})
+    metrics = {"call": 2, "state": "completed", "outputTokens": 120, "tokensPerSecond": 30.0}
+    store.model_metrics(task, metrics)
+    for _ in range(21):
+        store.progress(task, "explore")
+    if cancel:
+        store.cancel(task, "alice", policy)
+    store.finish(task)
+    state = store.task(task, "alice", policy, 2)
+    assert len(state["history"]) == 20 and len(state["messages"]) == 1
+    cards = state["activities"]
+    assert [c["activityId"] for c in cards] == [c["activityId"] for c in (first, second, third)]
+    assert [c["status"] for c in cards] == ["succeeded", "cancelled" if cancel else "failed", "cancelled"]
+    assert cards[0]["returnedRows"] == 1
+    assert state["modelMetrics"] == metrics
+    assert "activities" not in store.task(task, "alice", policy)
+
+
+@pytest.mark.parametrize("column", ["html", "html_path"])
+def test_migration_drops_html_fields_and_preserves_saved_version(mysql_env, column):
+    settings, store, *_ = mysql_env
+    _, report, _ = generate(mysql_env)
+    args = report["reportId"], "alice", settings.policy()
+    before = store.report_snapshot(*args)
     with store.engine.begin() as db:
-        db.exec_driver_sql("ALTER TABLE versions DROP COLUMN html_path")
-        db.exec_driver_sql("ALTER TABLE versions ADD COLUMN html MEDIUMTEXT NOT NULL AFTER definition")
-        db.exec_driver_sql(
-            "INSERT INTO versions(report_id,version,definition,html) VALUES(%s,1,%s,%s)",
-            (report_id, "{}", "<html>历史报表</html>"),
-        )
+        db.exec_driver_sql(f"ALTER TABLE versions ADD COLUMN {column} TEXT")
+        db.exec_driver_sql(f"UPDATE versions SET {column}=%s", ("历史产物",))
     store.initialize()
-    with store.db() as db:
-        row = (
-            db.exec_driver_sql("SELECT html_path FROM versions WHERE report_id=%s AND version=1", (report_id,))
-            .mappings()
-            .one()
-        )
-    assert row["html_path"] == f"{report_id}/v1-legacy.html"
-    assert store.read_report(row["html_path"]) == "<html>历史报表</html>"
+    store.initialize()
+    assert store.report_snapshot(*args) == before
 
 
 def test_legacy_report_schema_keeps_current_version_and_assigns_category(mysql_env):
@@ -113,51 +131,100 @@ def test_legacy_report_schema_keeps_current_version_and_assigns_category(mysql_e
     report_id = report["reportId"]
     with store.db(True) as db:
         db.exec_driver_sql(
-            "ALTER TABLE reports DROP FOREIGN KEY reports_category_fk, DROP FOREIGN KEY reports_active_version_fk"
+            "ALTER TABLE reports DROP FOREIGN KEY reports_shared_category_fk, DROP FOREIGN KEY reports_active_version_fk, "
+            "DROP FOREIGN KEY reports_published_version_fk"
         )
-        db.exec_driver_sql("ALTER TABLE reports DROP COLUMN category_id, RENAME COLUMN active_version TO version")
+        db.exec_driver_sql(
+            "ALTER TABLE reports DROP COLUMN category_id, DROP COLUMN name, DROP COLUMN description, "
+            "DROP COLUMN published_version, RENAME COLUMN active_version TO version"
+        )
         db.exec_driver_sql("ALTER TABLE versions MODIFY report_id CHAR(32) COLLATE utf8mb4_0900_ai_ci NOT NULL")
         db.exec_driver_sql("DROP TABLE report_categories")
     store.initialize()
     store.initialize()
-    migrated = store.report(report_id, "alice", policy)
+    migrated = store.report_snapshot(report_id, "alice", policy)
     assert migrated["version"] == migrated["active_version"] == 1
-    assert store.categories("alice") == [{"categoryId": migrated["category_id"], "name": "未分类"}]
+    assert store.publication(report_id, policy) == dict(
+        reportId=report_id, name=None, description="", publishedVersion=None
+    )
+    assert store.categories() == [{"categoryId": migrated["category_id"], "name": "未分类"}]
+
+
+def test_manual_publication_keeps_name_and_pins_version(mysql_env):
+    settings, store, *_ = mysql_env
+    policy = settings.policy()
+    _, report, dataset = generate(mysql_env)
+    rid = report["reportId"]
+    url, listing = f"/api/reports/{rid}/publication", "/api/report-publications"
+    first = dict(name="  订单看板  ", description="金额_%", version=1, expectedPublishedVersion=None)
+    card = dict(reportId=rid, name="订单看板", description="金额_%", publishedVersion=1)
+    with TestClient(create_app(settings, store), headers={"user_id": "alice"}) as client:
+        assert client.get(url).json()["data"]["publishedVersion"] is None
+        assert client.get(listing).json()["rows"] == []
+        for _ in range(2):
+            assert client.put(url, json=first).json()["data"] == card
+        revision = store.submit("alice", policy, "revision", dict(reportId=rid, baseVersion=1), "revise-order")
+        assert store.claim("worker")["id"] == revision
+        assert ReportService(store).publish(revision, dataset, [{"kind": "table"}], "查看订单。")["version"] == 2
+        assert client.get(listing, params={"keyword": "_%"}).json()["rows"][0]["reports"] == [card]
+        assert client.get(listing, params={"keyword": "%_"}).json()["rows"] == []
+        assert client.get(listing, headers={"user_id": "bob"}).json()["rows"][0]["reports"] == [card]
+        assert client.put(url, json=first, headers={"user_id": "bob"}).json()["data"] == card
+        editing = client.get("/api/reports").json()["rows"][0]
+        assert (editing["version"], editing["publishedVersion"]) == (2, 1)
+        next_version = dict(name="新名称", version=2, expectedPublishedVersion=1)
+        assert client.put(url, json=next_version | {"version": 3}).status_code == 404
+        assert client.put(url, json=next_version).json()["data"] == card | dict(name="新名称", publishedVersion=2)
+        assert client.put(url, json=first).status_code == 409
+        rename = next_version | dict(name="正式订单", description="", expectedPublishedVersion=2)
+        saved = card | dict(name="正式订单", description="", publishedVersion=2)
+        assert client.put(url, json=rename).json()["data"] == saved
+        store.initialize()
+        assert client.get(url).json()["data"] == saved
+        assert client.get(listing).json()["rows"][0]["reports"] == [saved]
+        with store.db() as db:
+            assert db.exec_driver_sql("SELECT COUNT(*) FROM tasks").scalar_one() == 2
+            assert db.exec_driver_sql("SELECT COUNT(*) FROM versions").scalar_one() == 2
 
 
 def test_category_crud_and_version_switch(mysql_env):
     settings, store, *_ = mysql_env
     policy = settings.policy()
-    alice, bob = {"X-User-Id": "alice"}, {"X-User-Id": "bob"}
+    alice, bob = {"user_id": "alice"}, {"user_id": "bob"}
     categories_url = "/api/report-categories"
     with TestClient(create_app(settings, store)) as client:
         created = client.post(categories_url, headers=alice, json={"name": " 统计 "})
         assert created.status_code == 200
         category_id = created.json()["data"]["categoryId"]
         category_url = f"{categories_url}/{category_id}"
-        assert client.get(categories_url, headers=bob).json() == {"code": 200, "message": "查询成功", "rows": []}
+        assert client.get(categories_url, headers=bob).json()["rows"] == [{"categoryId": category_id, "name": "统计"}]
         assert client.delete(category_url, headers=bob).status_code == 500
-        assert client.post(categories_url, headers=alice, json={"name": "统计"}).status_code == 409
-        updated = client.put(category_url, headers=alice, json={"name": "订单统计"})
+        assert client.post(categories_url, headers=bob, json={"name": "统计"}).status_code == 409
+        updated = client.put(category_url, headers=bob, json={"name": "订单统计"})
         assert updated.json()["data"] == {"categoryId": category_id, "name": "订单统计"}
 
         request = {"categoryId": category_id, "instruction": "统计", "idempotencyKey": "queue-test"}
-        assert client.post("/api/report-tasks", headers=bob, json=request).status_code == 500
-        accepted = client.post("/api/report-tasks", headers=alice, json=request)
+        accepted = client.post("/api/report-tasks", headers=bob, json=request)
         assert accepted.status_code == accepted.json()["code"] == 200
         assert accepted.json()["data"]["sessionId"] == accepted.json()["data"]["taskId"]
         assert (
-            client.post("/api/report-tasks", headers=alice, json=request).json()["data"]["sessionId"]
+            client.post("/api/report-tasks", headers=bob, json=request).json()["data"]["sessionId"]
             == accepted.json()["data"]["sessionId"]
         )
+        bob_task = accepted.json()["data"]["taskId"]
+        assert client.get("/api/report-tasks", headers=alice).json()["rows"] == []
+        assert client.get("/api/report-tasks", headers=bob).json()["rows"][0]["taskId"] == bob_task
+        assert client.get(f"/api/report-tasks/{bob_task}", headers=alice).status_code == 500
+        assert client.post(f"/api/report-tasks/{bob_task}/cancel", headers=alice).status_code == 500
         assert client.delete(category_url, headers=alice).status_code == 409
-        store.cancel(accepted.json()["data"]["taskId"], "alice", policy)
+        store.cancel(bob_task, "bob", policy)
 
-        _, report, dataset = generate(mysql_env, category_id=category_id)
+        _, report, dataset = generate(mysql_env, owner="bob", category_id=category_id)
         report_id = report["reportId"]
         report_url, preview = f"/api/reports/{report_id}", f"/reports/{report_id}"
         assert client.get("/api/reports", headers=alice).json()["rows"][0]["categoryName"] == "订单统计"
         assert client.delete(category_url, headers=alice).status_code == 409
+        assert client.delete(report_url, headers=alice).status_code == 500
 
         def revise(base, key):
             task = store.submit("alice", policy, "revision", dict(reportId=report_id, baseVersion=base), key)
@@ -166,33 +233,119 @@ def test_category_crud_and_version_switch(mysql_env):
 
         revision_task, revised = revise(1, "revision-key-1")
         assert revised["version"] == 2
-        assert client.get(preview, headers=alice).text != client.get(preview + "?v=1", headers=alice).text
+        assert client.get(report_url + "/view", headers=alice).json()["data"]["version"] == 2
+        assert client.get(report_url + "/view?v=1", headers=alice).json()["data"]["version"] == 1
         assert client.get(preview + "?v=0", headers=alice).status_code == 400
         assert client.get(preview + "?v=3", headers=alice).status_code == 404
-        assert client.get(report_url + "/versions", headers=bob).status_code == 500
+        assert client.get(report_url + "/versions", headers=bob).json()["rows"][0]["version"] == 2
         switch = report_url + "/active-version"
         assert client.put(switch, headers=alice, json={"version": 3}).status_code == 404
-        assert client.put(switch, headers=bob, json={"version": 1}).status_code == 500
+        assert client.put(switch, headers=bob, json={"version": 1}).status_code == 200
         assert client.put(switch, headers=alice, json={"version": 1}).status_code == 200
         assert client.get(report_url + "/versions", headers=alice).json()["rows"] == [
             {"version": 2, "active": False},
             {"version": 1, "active": True},
         ]
-        assert client.get(preview, headers=alice).text == client.get(preview + "?v=1", headers=alice).text
+        active = client.get(report_url + "/data", headers=alice).json()["data"]
+        assert active["version"] == 1 and active["datasets"][dataset["datasetId"]]["rows"] == dataset["rows"]
         stream_url = f"/api/report-tasks/{revision_task}/events"
         stream = client.get(stream_url, headers=alice)
         result = next(json.loads(line[6:])["data"] for line in stream.text.splitlines() if line.startswith("data: "))
         assert result["version"] == 2 and result["reportUrl"] == preview + "?v=2"
-        assert result["html"] == client.get(result["reportUrl"], headers=alice).text
+        assert (
+            result["report"]["datasets"]
+            == client.get(report_url + "/data?v=2", headers=alice).json()["data"]["datasets"]
+        )
         assert client.get(stream_url, headers=bob).status_code == 500
         assert revise(1, "revision-key-2")[1]["version"] == 3
         download = client.get(report_url + "/download?v=2", headers=alice)
-        assert download.headers["Content-Disposition"].endswith('-v2.html"')
+        assert download.headers["Content-Disposition"].endswith('-v2.json"')
+        assert download.json()["data"]["datasets"] == result["report"]["datasets"]
 
         new_id = client.post(categories_url, headers=alice, json={"name": "归档"}).json()["data"]["categoryId"]
-        assert client.put(report_url + "/category", headers=alice, json={"categoryId": new_id}).status_code == 200
+        assert client.put(report_url + "/category", headers=bob, json={"categoryId": new_id}).status_code == 200
         assert client.delete(category_url, headers=alice).json() == {"code": 200, "message": "操作成功", "data": None}
         assert client.get("/api/reports", headers=alice).json()["rows"][0]["categoryId"] == new_id
+
+
+def test_delete_report_removes_versions_tasks_conversation_and_unshared_scripts(mysql_env):
+    settings, store, *_ = mysql_env
+    policy = settings.policy()
+    first_task, first_report, dataset = generate(mysql_env, key="delete-first")
+    report_id = first_report["reportId"]
+    shared_path = store.save_script("SELECT 1 AS shared_value", sql=True)
+    task_path = store.save_script("SELECT 2 AS task_value", sql=True)
+    dataset_path = store.save_script("SELECT 3 AS dataset_value", sql=True)
+
+    revision = store.submit(
+        "alice",
+        policy,
+        "revision",
+        {"reportId": report_id, "baseVersion": 1, "instruction": "改为表格"},
+        "delete-revision",
+    )
+    assert store.claim("delete-worker")["id"] == revision
+    revised_dataset = dict(dataset, scriptPath=shared_path)
+    ReportService(store).publish(revision, revised_dataset, [{"kind": "table"}], "查看订单。")
+
+    _, second_report, _ = generate(mysql_env, key="delete-second")
+    second_id = second_report["reportId"]
+    with store.db(True) as db:
+        definition = json.loads(
+            db.exec_driver_sql(
+                "SELECT definition FROM versions WHERE report_id=%s AND version=1", (second_id,)
+            ).scalar_one()
+        )
+        definition["sharedScript"] = {"scriptPath": shared_path}
+        db.exec_driver_sql(
+            "UPDATE versions SET definition=%s WHERE report_id=%s AND version=1",
+            (json.dumps(definition), second_id),
+        )
+
+    pending = store.submit(
+        "alice",
+        policy,
+        "revision",
+        {"reportId": report_id, "baseVersion": 2, "instruction": "增加指标"},
+        "delete-pending",
+    )
+    with store.db(True) as db:
+        payload = json.loads(db.exec_driver_sql("SELECT payload FROM tasks WHERE id=%s", (pending,)).scalar_one())
+        payload["agentState"] = {"nested": {"scriptPath": task_path}}
+        db.exec_driver_sql("UPDATE tasks SET payload=%s WHERE id=%s", (json.dumps(payload), pending))
+        db.exec_driver_sql(
+            "INSERT INTO datasets(id,task_id,definition) VALUES(%s,%s,%s)",
+            ("delete-dataset", pending, json.dumps({"nested": [{"scriptPath": dataset_path}]})),
+        )
+
+    url = f"/api/reports/{report_id}"
+    with TestClient(create_app(settings, store), headers={"user_id": "alice"}) as client:
+        assert client.delete(url).status_code == 409
+        store.cancel(pending, "alice", policy)
+        response = client.delete(url)
+        assert response.json() == {"code": 200, "message": "删除成功", "data": None}
+        assert client.get(url + "/versions").status_code == 500
+        assert client.get(url + "/conversation").status_code == 500
+
+    task_ids = (first_task, revision, pending)
+    placeholders = ",".join(["%s"] * len(task_ids))
+    with store.db() as db:
+        assert db.exec_driver_sql("SELECT COUNT(*) FROM reports WHERE id=%s", (report_id,)).scalar_one() == 0
+        assert db.exec_driver_sql("SELECT COUNT(*) FROM versions WHERE report_id=%s", (report_id,)).scalar_one() == 0
+        for table in ("tasks", "events", "datasets", "request_keys"):
+            column = "id" if table == "tasks" else "task_id"
+            assert (
+                db.exec_driver_sql(
+                    f"SELECT COUNT(*) FROM {table} WHERE {column} IN ({placeholders})", task_ids
+                ).scalar_one()
+                == 0
+            )
+    assert store.report_path(shared_path).is_file()
+    assert not store.report_path(task_path).exists()
+    assert not store.report_path(dataset_path).exists()
+
+    store.remove_report(second_id, "alice", policy)
+    assert not store.report_path(shared_path).exists()
 
 
 def test_mysql_monthly_table_family_discovery_and_union(mysql_env):
@@ -224,32 +377,26 @@ def test_result_limits_close_stream_without_reusing_dirty_connection(mysql_env):
     assert not data["truncated"] and data["rows"][0]["total"] == "40.00"
 
 
-async def test_refresh_no_model_and_revision_reuses_dataset(mysql_env):
-    settings, store, query, admin, a, _, _ = mysql_env
-    policy = settings.policy()
-    _, report, _ = generate(mysql_env)
-    with admin.begin() as db:
-        db.exec_driver_sql(f"UPDATE `{a}`.orders SET amount=22.34 WHERE id=1")
-    payload = {"reportId": report["reportId"], "baseVersion": 1}
-    task_id = store.submit("alice", policy, "refresh", payload, "refresh-key")
-    assert store.submit("alice", policy, "refresh", payload, "refresh-key-2") == task_id
-    claimed = store.claim("worker")
-
-    class ForbiddenModel:
-        def __getattribute__(self, key):
-            raise AssertionError("Refresh must not touch model")
-
-    await execute(settings, store, query, ReportService(store), claimed, model=ForbiddenModel())
-    assert store.task(task_id, "alice", policy)["status"] == "completed"
-    latest = store.report(report["reportId"], "alice", policy)
-    assert latest["version"] == 2 and "42.34" in latest["html"] and "当前查询返回2行" in latest["html"]
-    assert store.submit("alice", policy, "refresh", payload, "refresh-key-2") == task_id
-    payload = {"reportId": report["reportId"], "baseVersion": 2, "instruction": "改为表格"}
-    revision = store.submit("alice", policy, "revision", payload, "revision-key")
-    store.claim("worker")
-    definition = json.loads(latest["definition"])
-    ReportService(store).publish(revision, definition["dataset"], [{"kind": "table"}], definition["summary"])
-    assert store.report(report["reportId"], "alice", policy)["version"] == 3
+def test_live_reads_reflect_database_changes_without_saving_versions(mysql_env):
+    settings, store, _, admin, a, _, _ = mysql_env
+    _, report, dataset = generate(mysql_env)
+    rid = report["reportId"]
+    args = rid, "alice", settings.policy()
+    store.publication(rid, settings.policy(), {"name": "订单", "version": 1, "expectedPublishedVersion": None})
+    before = store.report_snapshot(*args, with_conversation=True)
+    with TestClient(create_app(settings, store), headers={"user_id": "alice"}) as client:
+        url = f"/api/reports/{rid}/data"
+        assert client.get(url).json()["data"]["datasets"][dataset["datasetId"]]["rows"] == dataset["rows"]
+        with admin.begin() as db:
+            db.exec_driver_sql(f"UPDATE `{a}`.orders SET amount=22.34 WHERE id=1")
+        for response in (client.get(url), client.post(url, json={"baseVersion": 1})):
+            result = response.json()["data"]
+            assert result["version"] == 1
+            assert result["datasets"][dataset["datasetId"]]["rows"][0]["total"] == "42.34"
+    assert store.report_versions(rid, settings.policy()) == [{"version": 1, "active": True}]
+    assert store.report_snapshot(*args, with_conversation=True) == before
+    with store.db() as db:
+        assert db.exec_driver_sql("SELECT COUNT(*) FROM tasks").scalar_one() == 1
 
 
 def test_version_race_and_cancel_prevent_publication(mysql_env):
@@ -268,12 +415,12 @@ def test_version_race_and_cancel_prevent_publication(mysql_env):
     ReportService(store).publish(first, dataset, [{"kind": "table"}], "按客户统计所选范围内的订单金额。")
     with pytest.raises(Failure):
         ReportService(store).publish(second, dataset, [{"kind": "table"}], "按客户统计所选范围内的订单金额。")
-    assert store.report(report["reportId"], "alice", policy)["version"] == 2
-    assert len(list((settings.report_dir / report["reportId"]).glob("v2-*.html"))) == 1
+    assert store.report_snapshot(report["reportId"], "alice", policy)["version"] == 2
+    assert len(store.report_versions(report["reportId"], policy)) == 2
     store.cancel(second, "alice", policy)
     with pytest.raises(Failure):
         ReportService(store).publish(second, dataset, [{"kind": "table"}], "按客户统计所选范围内的订单金额。")
-    assert len(list((settings.report_dir / report["reportId"]).glob("v2-*.html"))) == 1
+    assert len(store.report_versions(report["reportId"], policy)) == 2
 
 
 def test_new_report_sessions_leases_and_idempotency(mysql_env):
@@ -319,7 +466,7 @@ def test_http_proxy_identity_origin_download_sse_and_scope_change(mysql_env):
     task, report, _ = generate(mysql_env)
     with TestClient(create_app(settings, store), raise_server_exceptions=False) as client:
         assert client.get(f"/reports/{report['reportId']}").status_code == 401
-        alice = {"X-User-Id": "alice"}
+        alice = {"user_id": "alice"}
         assert client.get("/api/identity", headers=alice).json()["data"]["userId"] == "alice"
         assert client.get(f"/reports/{report['reportId']}", headers=alice).status_code == 200
         assert (
@@ -334,7 +481,7 @@ def test_http_proxy_identity_origin_download_sse_and_scope_change(mysql_env):
         assert "completed" in stream.text and "SELECT" not in stream.text
         assert client.get(f"/api/reports/{report['reportId']}/download", headers=alice).status_code == 200
         assert "rows" in client.get("/api/reports", headers=alice).json()
-        assert client.get(f"/reports/{report['reportId']}", headers={"X-User-Id": "bob"}).status_code == 500
+        assert client.get(f"/reports/{report['reportId']}", headers={"user_id": "bob"}).status_code == 200
         policy_config = json.loads(policy_path.read_text())
         policy_config["policy_version"] = "2"
         policy_path.write_text(json.dumps(policy_config))
@@ -357,7 +504,7 @@ async def test_real_runtime_uses_sdk_and_publishes(mysql_env):
                 self.steps = iter(
                     [
                         (
-                            "publish_html_report",
+                            "publish_report",
                             {
                                 "datasetId": dataset_id,
                                 "blocks": [{"kind": "metric", "y": "total"}],
@@ -372,36 +519,33 @@ async def test_real_runtime_uses_sdk_and_publishes(mysql_env):
     model = Model(
         [
             ("discover_metadata", {}),
-            ("trial_report_script", {
-                "script": (
-                    "def build_query(filters, available_tables):\n"
-                    f"    sql = 'SELECT SUM(amount) AS total FROM `{a}`.orders'\n"
-                    "    if filters['minimum'] is None:\n"
-                    "        return {'sql': sql, 'parameters': {}}\n"
-                    "    return {'sql': sql + ' WHERE amount >= :minimum', 'parameters': filters}"
-                ),
-                "filters": {"minimum":{"type":"integer","label":"最低金额","default":None}},
-                "trials": [{"minimum":15}],
-            }),
+            (
+                "trial_report_sql",
+                {
+                    "sql": f"SELECT SUM(amount) AS total FROM `{a}`.orders WHERE :minimum IS NULL OR amount >= :minimum",
+                    "filters": {"minimum": {"type": "integer", "label": "最低金额", "default": None}},
+                    "trials": [{"minimum": 15}],
+                },
+            ),
         ]
     )
     await execute(settings, store, query, ReportService(store), claimed, model)
     state = store.task(task_id, "alice", policy)
     assert state["status"] == "completed" and model.calls == 3
-    published = store.report(state["reportId"], "alice", policy)
-    assert "40.00" in published["html"] and "汇总订单金额" in published["html"]
+    published = store.report_snapshot(state["reportId"], "alice", policy)
+    snapshot = public_snapshot(json.loads(published["definition"]), state["reportId"], 1, settings.time_zone)
+    assert "40.00" in json.dumps(snapshot) and snapshot["columnLabels"]["total"] == "订单金额"
     assert json.loads(published["definition"])["summary"] == "汇总所选范围内的订单金额合计"
     dataset = json.loads(published["definition"])["dataset"]
-    assert dataset["queryVersion"] == 2 and "sql" not in dataset
+    assert dataset["queryVersion"] == 3 and dataset["scriptPath"].endswith(".sql")
     assert "def build_query" not in published["definition"]
-    refresh = store.submit("alice", policy, "refresh", {
-        "reportId": state["reportId"], "baseVersion": 1, "filters": {dataset["datasetId"]: {"minimum": 15}},
-    }, "trial-refresh")
-    await execute(settings, store, query, ReportService(store), store.claim("worker"), model=object())
-    assert store.task(refresh, "alice", policy)["status"] == "completed"
-    updated = json.loads(store.report(state["reportId"], "alice", policy)["definition"])["dataset"]
-    assert updated["rows"] == [{"total":"20.00"}] and updated["scriptPath"] == dataset["scriptPath"]
-    assert "script" not in updated and "script" not in dataset and store.read_script(updated["scriptPath"])
+    key = dataset["datasetId"]
+    with TestClient(create_app(settings, store), headers={"user_id": "alice"}) as client:
+        response = client.post(
+            f"/api/reports/{state['reportId']}/data", json={"baseVersion": 1, "filters": {key: {"minimum": 15}}}
+        )
+        assert response.json()["data"]["datasets"][key]["rows"] == [{"total": "20.00"}]
+    assert store.report_snapshot(state["reportId"], "alice", policy)["definition"] == published["definition"]
 
 
 async def test_clarification_resume_preserves_model_budget(mysql_env):
@@ -428,7 +572,7 @@ async def test_report_conversation_survives_clarification_and_revision(mysql_env
     settings, store, query, *_ = mysql_env
     policy = settings.policy()
     reports = ReportService(store)
-    owner = {"X-User-Id": "alice"}
+    owner = {"user_id": "alice"}
     task_id = submit_generation(store, policy, "alice", "统计本年度订单", "dialogue-create")
     question = "订单跨午夜时，按哪个业务时区确定所属日期？"
     asked = ScriptedModel([("request_clarification", {"question": question})])
@@ -456,7 +600,7 @@ async def test_report_conversation_survives_clarification_and_revision(mysql_env
                 self.steps = iter(
                     [
                         (
-                            "publish_html_report",
+                            "publish_report",
                             {
                                 "datasetId": dataset_id,
                                 "blocks": [{"kind": "table"}],
@@ -468,7 +612,7 @@ async def test_report_conversation_survives_clarification_and_revision(mysql_env
                 )
             return super().respond(request)
 
-    model = Generate([("discover_metadata", {}), ("trial_report_script", script_args(sql))])
+    model = Generate([("discover_metadata", {}), ("trial_report_sql", script_args(sql))])
     try:
         await execute(settings, store, query, reports, resumed, model)
     finally:
@@ -478,7 +622,7 @@ async def test_report_conversation_survives_clarification_and_revision(mysql_env
     messages = [event["conversationMessage"] for event in finished["history"] if "conversationMessage" in event]
     assert [message["kind"] for message in messages] == ["instruction", "clarification", "answer", "report"]
     report_id = finished["reportId"]
-    base = json.loads(store.report(report_id, "alice", policy)["definition"])
+    base = json.loads(store.report_snapshot(report_id, "alice", policy)["definition"])
     path = f"/api/reports/{report_id}"
     with TestClient(create_app(settings, store)) as client:
         first = client.get(path + "/conversation", headers=owner).json()["data"]
@@ -515,11 +659,12 @@ async def test_report_conversation_survives_clarification_and_revision(mysql_env
         store.answer(revision, "alice", policy, "人民币")
         answered = client.get(path + "/conversation?v=1", headers=owner).json()["data"]
         assert [m["text"] for m in answered["messages"][-3:]] == ["总额用指标卡展示", "指标卡使用哪种币种？", "人民币"]
+        assert client.get(path + "/conversation?v=1", headers={"user_id": "bob"}).json()["data"] == first
 
         model = ScriptedModel(
             [
                 (
-                    "publish_html_report",
+                    "publish_report",
                     {
                         "datasetId": base["dataset"]["datasetId"],
                         "blocks": [{"kind": "metric", "y": "total"}],
@@ -537,7 +682,7 @@ async def test_report_conversation_survives_clarification_and_revision(mysql_env
         assert second["sessionId"] == first["sessionId"] and second["version"] == 2
         assert second["messages"][:-1] == answered["messages"]
         assert client.get(path + "/conversation?v=1", headers=owner).json()["data"] == first
-        assert client.get(path + "/conversation", headers={"X-User-Id": "bob"}).status_code == 500
+        assert client.get(path + "/conversation", headers={"user_id": "bob"}).json()["data"] == second
 
 
 async def test_query_correction_can_continue_after_multiple_failures(mysql_env):
@@ -554,12 +699,12 @@ async def test_query_correction_can_continue_after_multiple_failures(mysql_env):
     runtime.discovered = True
     runtime.authorized_tables = {}
     for sql in ("first", "first", "second", "third"):
-        result = await runtime.trial_report_script(**script_args(sql))
+        result = await runtime.trial_report_sql(**script_args(sql))
         assert "查询字段、分组或语法需要调整" in result["message"]
     assert store.task(task_id, "alice", policy)["phase"] == "correct"
 
 
-async def test_cancel_waits_for_query_and_preserves_report(mysql_env):
+async def test_cancel_waits_for_query_and_preserves_report(mysql_env, monkeypatch):
     settings, store, _, *_ = mysql_env
     policy = settings.policy()
     _, report, data = generate(mysql_env)
@@ -572,7 +717,18 @@ async def test_cancel_waits_for_query_and_preserves_report(mysql_env):
             release.wait(3)
             return data
 
-    task_id = store.submit("alice", policy, "refresh", {"reportId": report["reportId"], "baseVersion": 1}, "cancel-key")
+    async def run_query(runtime):
+        await runtime.blocking(runtime.query.execute)
+        runtime.guard()
+
+    monkeypatch.setattr(Runtime, "run", run_query)
+    task_id = store.submit(
+        "alice",
+        policy,
+        "revision",
+        {"reportId": report["reportId"], "baseVersion": 1, "instruction": "更新统计口径"},
+        "cancel-key",
+    )
     task = store.claim("worker")
     pending = asyncio.create_task(execute(settings, store, SlowQuery(), ReportService(store), task))
     await asyncio.to_thread(entered.wait, 2)
@@ -581,7 +737,7 @@ async def test_cancel_waits_for_query_and_preserves_report(mysql_env):
     release.set()
     await pending
     assert store.task(task_id, "alice", policy)["status"] == "cancelled"
-    assert store.report(report["reportId"], "alice", policy)["version"] == 1
+    assert store.report_snapshot(report["reportId"], "alice", policy)["version"] == 1
 
 
 def test_long_running_task_can_publish_after_failed_render(mysql_env):
@@ -595,13 +751,11 @@ def test_long_running_task_can_publish_after_failed_render(mysql_env):
         ReportService(store).publish(
             task_id, data, [{"kind": "metric", "y": "total"}], "按客户统计所选范围内的订单金额。"
         )
-    assert store.report(report["reportId"], "alice", policy)["version"] == 1
+    assert store.report_snapshot(report["reportId"], "alice", policy)["version"] == 1
     with store.db(True) as db:
-        db.exec_driver_sql(
-            "UPDATE tasks SET started=%s WHERE id=%s", (time.time() - 3600, task_id)
-        )
+        db.exec_driver_sql("UPDATE tasks SET started=%s WHERE id=%s", (time.time() - 3600, task_id))
     ReportService(store).publish(task_id, data, [{"kind": "table"}], "按客户统计所选范围内的订单金额。")
-    assert store.report(report["reportId"], "alice", policy)["version"] == 2
+    assert store.report_snapshot(report["reportId"], "alice", policy)["version"] == 2
 
 
 async def test_model_text_cannot_mark_task_completed(mysql_env):

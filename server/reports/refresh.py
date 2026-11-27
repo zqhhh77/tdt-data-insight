@@ -9,6 +9,54 @@ from sqlglot.lineage import lineage
 
 from ..config import Failure
 
+TIME_RANGE_PRESETS = [
+    {"key": "yesterday", "label": "昨天", "rule": {"kind": "calendar", "unit": "day", "count": 1, "offset": -1}},
+    {"key": "last3Days", "label": "最近3天", "rule": {"kind": "rolling", "unit": "day", "count": 3}},
+    {"key": "last7Days", "label": "最近7天", "rule": {"kind": "rolling", "unit": "day", "count": 7}},
+    {"key": "lastWeek", "label": "上周", "rule": {"kind": "calendar", "unit": "week", "count": 1, "offset": -1}},
+    {"key": "thisMonth", "label": "这个月", "rule": {"kind": "calendar", "unit": "month", "count": 1, "offset": 0}},
+    {"key": "lastMonth", "label": "上个月", "rule": {"kind": "calendar", "unit": "month", "count": 1, "offset": -1}},
+    {
+        "key": "lastQuarter",
+        "label": "上个季度",
+        "rule": {"kind": "calendar", "unit": "quarter", "count": 1, "offset": -1},
+    },
+]
+DEFAULT_TIME_RANGE_PRESET_KEYS = ("yesterday", "last3Days", "last7Days")
+
+
+def time_range_presets(additional=None, selected=None):
+    additional = [] if additional is None else additional
+    allowed = {item["key"] for item in TIME_RANGE_PRESETS}
+    if not isinstance(additional, list) or any(not isinstance(key, str) for key in additional):
+        raise Failure("时间快捷项格式不正确")
+    unknown = set(additional) - allowed
+    if unknown:
+        raise Failure("时间快捷项只支持昨天、最近3天、最近7天、上周、这个月、上个月、上个季度")
+    enabled = set(DEFAULT_TIME_RANGE_PRESET_KEYS) | set(additional)
+    if selected in allowed:
+        enabled.add(selected)
+    return [item for item in TIME_RANGE_PRESETS if item["key"] in enabled]
+
+
+def selected_time_preset(rule):
+    if rule == "last7Days":
+        return "last7Days"
+    if not isinstance(rule, dict):
+        return None
+    if rule.get("kind") == "rolling":
+        minutes = {"minute": 1, "hour": 60, "day": 1440, "week": 10080}.get(rule.get("unit"), 0) * rule.get("count", 0)
+        if minutes == 3 * 1440:
+            return "last3Days"
+        if minutes == 7 * 1440:
+            return "last7Days"
+    signature = rule.get("kind"), rule.get("unit"), rule.get("count"), rule.get("offset", 0)
+    for preset in TIME_RANGE_PRESETS:
+        candidate = preset["rule"]
+        if signature == (candidate["kind"], candidate["unit"], candidate["count"], candidate.get("offset", 0)):
+            return preset["key"]
+    return None
+
 
 def report_datasets(definition):
     dataset = definition["dataset"]
@@ -26,7 +74,7 @@ def date_value(value):
 
 def query_filters(data, time_bounds=None):
     parameters = data["parameters"]
-    if data.get("queryVersion") == 2:
+    if data.get("queryVersion") in (2, 3):
         return parameters, data.get("timeBounds", []), []
     editable, bounds, blocked = {}, {}, set()
     if not parameters:
@@ -39,16 +87,35 @@ def query_filters(data, time_bounds=None):
             blocked.add(name)
             continue
         editable[name] = parameters[name]
-        predicate = bind.parent
-        if (isinstance(predicate, (exp.GTE, exp.LT)) and predicate.expression is bind
-                and isinstance(predicate.this, exp.Column) and date_value(parameters[name])):
-            by_side = bounds.setdefault(predicate.this.sql(), {})
+        operand = bind
+        # MySQL DATE_FORMAT on a bound preserves the index on a yyyyMMddHHmmss column.
+        if isinstance(bind.parent, exp.TsOrDsToTimestamp) and isinstance(bind.parent.parent, exp.TimeToStr):
+            formatted = bind.parent.parent
+            if formatted.text("format") == "%Y%m%d%H%M%S":
+                operand = formatted
+        predicate = operand.parent
+        if (
+            isinstance(predicate, (exp.GTE, exp.LT))
+            and predicate.expression is operand
+            and date_value(parameters[name])
+        ):
+            field = predicate.this
+            if not (
+                isinstance(field, exp.Column)
+                or isinstance(field, exp.StrToTime)
+                and isinstance(field.this, exp.Column)
+                and field.text("format") == "%Y%m%d%H%M%S"
+            ):
+                continue
+            by_side = bounds.setdefault((field.sql(), type(operand)), {})
             by_side.setdefault(type(predicate), set()).add(name)
     for name in blocked:
         editable.pop(name, None)
     pairs = {
-        (start, end) for sides in bounds.values()
-        for start in sides.get(exp.GTE, ()) for end in sides.get(exp.LT, ())
+        (start, end)
+        for sides in bounds.values()
+        for start in sides.get(exp.GTE, ())
+        for end in sides.get(exp.LT, ())
         if start != end and start in editable and end in editable
     }
     if time_bounds is not None:
@@ -71,15 +138,61 @@ def refresh_options(definition):
             if pair:
                 mode = definition.get("timeRange", data.get("timeRange", "fixed"))
                 modes.append(mode)
-            groups.append(dict(datasetId=key, parameters=values, labels=data.get("filterLabels", {}), timeRange=mode,
-                               choiceParameters=[name for name in values if name in data.get("filterSources", {})],
-                               timeBounds=pair))
-            if data.get("queryVersion") == 2:
+            groups.append(
+                dict(
+                    datasetId=key,
+                    parameters=values,
+                    labels=data.get("filterLabels", {}),
+                    timeRange=mode,
+                    choiceParameters=[name for name in values if name in data.get("filterSources", {})],
+                    timeBounds=pair,
+                )
+            )
+            if data.get("queryVersion") in (2, 3):
                 groups[-1]["fields"] = data["filters"]
     shared = modes[0] if modes else "fixed"
     if any(mode != shared for mode in modes):
         shared = "mixed"
     options = dict(datasets=groups, timeRange=shared, dateFormat=definition.get("dateFormat", "original"))
+    layout = definition.get("filterLayout", {})
+    configured = layout.get("controls", {})
+    bindings = []
+    for group in groups:
+        if len(group["timeBounds"]) != 2:
+            continue
+        start, end = group["timeBounds"]
+        if configured.get(start) == "hidden" or configured.get(end) == "hidden":
+            continue
+        if layout.get("only") and not (start in configured and end in configured):
+            continue
+        bindings.append(
+            dict(
+                datasetId=group["datasetId"],
+                startParameter=start,
+                endParameter=end,
+                startLabel=group["labels"].get(start, "开始时间"),
+                endLabel=group["labels"].get(end, "结束时间"),
+                startValue=group["parameters"][start],
+                endValue=group["parameters"][end],
+            )
+        )
+    if bindings:
+        values = [item[key] for item in bindings for key in ("startValue", "endValue")]
+        has_time = any(isinstance(value, str) and len(value) > 10 for value in values)
+        pairs = {(item["startValue"], item["endValue"]) for item in bindings}
+        current = next(iter(pairs)) if len(pairs) == 1 else None
+        selected_preset = selected_time_preset(shared)
+        options["timeControl"] = dict(
+            widget="datetimeRange" if has_time else "dateRange",
+            label="时间范围",
+            valueFormat="YYYY-MM-DD HH:mm:ss" if has_time else "YYYY-MM-DD",
+            endExclusive=True,
+            submitMode="fixed",
+            selectedPreset=selected_preset,
+            value=None if current is None else {"start": current[0], "end": current[1]},
+            bindings=bindings,
+            presets=time_range_presets(definition.get("timePresets"), selected_preset),
+        )
     if "filterLayout" in definition:
         layout = definition["filterLayout"]
         controls = []
@@ -99,8 +212,14 @@ def refresh_options(definition):
                     raise Failure(f"不同数据集的 {name} 类型不一致，无法共用控件")
                 if target["parameters"][name] != source["parameters"][name]:
                     raise Failure(f"不同数据集的 {name} 当前取值不一致，无法共用控件")
-            controls.append(dict(parameter=name, widget=widget, datasetId=source["datasetId"],
-                                 targets=[g["datasetId"] for g in targets]))
+            controls.append(
+                dict(
+                    parameter=name,
+                    widget=widget,
+                    datasetId=source["datasetId"],
+                    targets=[g["datasetId"] for g in targets],
+                )
+            )
         options["controls"] = controls
         options["onlyControls"] = layout["only"]
     return options
@@ -108,8 +227,10 @@ def refresh_options(definition):
 
 def validate_choice_columns(sql, tables):
     """Trace both dropdown columns through joins, subqueries and set operations to stored fields."""
-    schema = {db: {table: dict.fromkeys(columns, "UNKNOWN") for table, columns in entries.items()}
-              for db, entries in tables.items()}
+    schema = {
+        db: {table: dict.fromkeys(columns, "UNKNOWN") for table, columns in entries.items()}
+        for db, entries in tables.items()
+    }
     try:
         outputs = lineage(None, sql, schema=schema, dialect="mysql")
     except (SqlglotError, ValueError):
@@ -118,12 +239,10 @@ def validate_choice_columns(sql, tables):
         raise Failure("候选查询须返回 value 和 label 两列")
     for name, output in outputs.items():
         for node in output.walk():
-            expr = node.expression.unalias()
-            if isinstance(expr, exp.Table) and expr.name in tables.get(expr.db, {}):
+            if node.downstream:
                 continue
-            while isinstance(expr, (exp.Paren, exp.Cast, exp.Trim, exp.Upper, exp.Lower)):
-                expr = expr.this
-            if not isinstance(expr, exp.Column) or not node.downstream:
+            expr = node.expression.unalias()
+            if not isinstance(expr, exp.Table) or expr.name not in tables.get(expr.db, {}):
                 raise Failure(f"候选 {name} 须取自授权业务表或字典表的实际字段，请核实候选值和名称的来源")
 
 
@@ -143,7 +262,13 @@ def filter_choices(definition, dataset_id, name, search, execute, build_source=N
             bind += "_"
         sql += f" AND (c.label LIKE :{bind} OR c.value LIKE :{bind})"
         parameters[bind] = f"%{search}%"
-    result = execute(sql + " ORDER BY c.label,c.value LIMIT 50", parameters)
+    widget = definition.get("filterLayout", {}).get("controls", {}).get(name)
+    sql += " ORDER BY c.label,c.value"
+    if search or widget != "select":
+        sql += " LIMIT 50"
+    result = execute(sql, parameters)
+    if result.get("truncated") and widget == "select" and not search:
+        raise Failure("候选数据超过单次读取上限，请将该筛选项改为可搜索下拉")
     return result["rows"]
 
 
@@ -151,7 +276,7 @@ def check_partition_range(tables, families, start, end):
     partitions = {}
     for table in tables:
         for prefix in families.get(table.db, {}):
-            suffix = table.name[len(prefix):]
+            suffix = table.name[len(prefix) :]
             if table.name.startswith(prefix) and re.fullmatch(r"\d{6}", suffix):
                 partitions.setdefault((table.db, prefix), set()).add(suffix)
     last = end - timedelta(microseconds=1)
@@ -193,25 +318,42 @@ def relative_bounds(rule, now):
     return bounds
 
 
-def validate_filter(spec, value):
+def validate_filter(name, spec, value):
+    field = f"筛选参数 {name}（{spec['label']}）"
+    kind = spec["type"]
+    expected = {
+        "string": "非空字符串（最多一千字符）",
+        "integer": "整数",
+        "number": "有限数值",
+        "boolean": "布尔值（true 或 false）",
+        "date": "有效日期或日期时间（如 2026-11-21）",
+    }[kind]
     if spec["multiple"]:
         if not isinstance(value, list) or len(value) > 100:
-            raise Failure("多选筛选值须为不超过一百项的数组")
+            raise Failure(f"{field} 是多选项，请传入不超过一百项的数组，元素类型为{expected}")
         values = value
     else:
+        if isinstance(value, list):
+            raise Failure(f"{field} 是单值项，请传入单个{expected}")
         values = [] if value is None else [value]
     if spec["required"] and not values:
-        raise Failure(f"请填写{spec['label']}")
+        raise Failure(f"请填写{field}")
     for item in values:
-        kind = spec["type"]
         if not (
-            kind == "string" and isinstance(item, str) and 0 < len(item) <= 1000
-            or kind == "integer" and type(item) is int
-            or kind == "number" and (type(item) is int or type(item) is float and isfinite(item))
-            or kind == "boolean" and type(item) is bool
-            or kind == "date" and date_value(item)
+            kind == "string"
+            and isinstance(item, str)
+            and 0 < len(item) <= 1000
+            or kind == "integer"
+            and type(item) is int
+            or kind == "number"
+            and (type(item) is int or type(item) is float and isfinite(item))
+            or kind == "boolean"
+            and type(item) is bool
+            or kind == "date"
+            and date_value(item)
         ):
-            raise Failure(f"{spec['label']}的筛选值类型或格式不正确")
+            target = "数组元素" if spec["multiple"] else "值"
+            raise Failure(f"{field} 的{target}类型或格式有误，请使用{expected}")
 
 
 def refresh_parameters(definition, payload, now, families):
@@ -243,14 +385,15 @@ def refresh_parameters(definition, payload, now, families):
         editable, pair, tables = query_filters(data)
         for name, value in changes.items():
             if name not in editable:
-                raise Failure("筛选参数不存在或值类型与原条件不一致")
-            if data.get("queryVersion") == 2:
-                validate_filter(data["filters"][name], value)
+                raise Failure(f"筛选参数不存在：{name}。当前可用参数：{'、'.join(editable) or '无'}")
+            if data.get("queryVersion") in (2, 3):
+                validate_filter(name, data["filters"][name], value)
                 continue
-            if type(value) is not type(editable[name]):
-                raise Failure("筛选参数不存在或值类型与原条件不一致")
             if date_value(editable[name]) and not date_value(value):
-                raise Failure("日期条件须为有效的年、月、日或日期时间")
+                raise Failure(f"筛选参数 {name} 须为有效日期或日期时间（如 2026-11-21）")
+            if type(value) is not type(editable[name]):
+                expected = {str: "字符串", int: "整数", float: "浮点数", bool: "布尔值", list: "数组", dict: "对象"}
+                raise Failure(f"筛选参数 {name} 的值类型有误，请使用{expected[type(editable[name])]}")
         params.update(changes)
         if pair:
             start, end = pair

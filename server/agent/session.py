@@ -11,13 +11,13 @@ def conversation_user(task_id, text, answer_number=0):
     return UserMsg(name="user", content=message["text"], id=message["id"])
 
 
-def restore_conversation(store, report, owner, policy):
+def restore_conversation(store, report, policy):
     definition = json.loads(report["definition"])
     if "agentState" in definition:
         return AgentState.model_validate(definition["agentState"])
 
     version = report["version"]
-    turns = store.completed_report_tasks(report["report_id"], owner, policy, version)
+    turns = store.completed_report_tasks(report["report_id"], policy, version)
     state = AgentState(session_id=definition.get("sessionId", report["report_id"]))
     history = []
     while version in turns:
@@ -36,9 +36,9 @@ def restore_conversation(store, report, owner, policy):
 
 
 def conversation_checkpoint(state, reply):
-    # Keep the user dialogue portable across tasks whose tool calls use different datasets.
-    assistant = AssistantMsg(name="TDT", content=reply)
-    return AgentState(session_id=state.session_id, context=[*state.context, assistant]).model_dump(mode="json")
+    checkpoint = state.model_copy(deep=True)
+    checkpoint.context.append(AssistantMsg(name="TDT", content=reply))
+    return checkpoint.model_dump(mode="json")
 
 
 def assistant_message(checkpoint, kind):

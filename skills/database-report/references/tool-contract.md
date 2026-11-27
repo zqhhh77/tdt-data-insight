@@ -4,35 +4,29 @@ FunctionTool 包装 Python 函数，Toolkit 仅注册以下工具。每个任务
 
 | 工具 | 输入 | 输出 |
 |---|---|---|
-| discover_metadata | 可选 multipleDatasets（默认 false）、reasoningEffort（none、low、medium、high） | 授权数据库、表、列类型、管理员 context 和下一步。multipleDatasets 表示预计需要多组查询，读取结构后即可试查。Agent 可在读取结构时按业务复杂度为后续轮次选档 |
-| publish_query_report | query、filters、blocks、columnLabels，可选 trials、timeBounds、timeRange | 一份查询的脚本试跑、抽样和报表发布。成功返回 reportId 和 version。若仅展示定义需修正，返回可复用的 datasetId |
-| trial_report_script | script、filters，可选 trials、timeBounds、timeRange、filterSources | 默认条件的 queryRef、datasetId、columns、preview（最多五行）、returnedRows、truncated、generatedAt；试跑失败返回原因 |
-| publish_html_report | datasetId: string, summary: string, blocks: array, columnLabels: object | reportId、version、reportUrl、downloadUrl |
+| discover_metadata | 可选 tables（完整库表名数组）、multipleDatasets、reasoningEffort、explorationGoal | 省略 tables 返回授权表目录，指定表时返回其真实结构、字段说明和关联。可继续补选表。声明探索目标后可批量试查并启用高思考 |
+| explore_schema | question，业务问题及已知统计口径 | 父 Agent 按需派发选表子 Agent，返回核对过的库表和字段、选择理由和待查事项。子 Agent 只可读取元数据并使用独立预算。 |
+| explore_display | question，用户要开放式设计的业务范围和效果 | 仅用于首次生成时明确委托的多维设计，返回实际 datasetId、候选 blocks、字段名称和布局理由，不发布报表或分析业务原因；已有报表的修订不提供此工具，直接复用基础版本或查询明确新增的数据 |
+| explore_sql_batch | 一组独立的 SQL，可附 purpose、baseDatasetId，并共用 filters、trials、timeBounds、timeRange | 一批计一次工具调用，按提交顺序返回结果。同批相同 SQL 共用一次试查，每个任务最多同时执行二十条；已有报表换源时返回可直接发布的 replaceDatasets |
+| inspect_dataset | datasetId，可选 offset、limit（最大 50） | 分页读取当前任务已验证数据集，供父 Agent比较维度和展示方式，不执行 SQL |
+| validate_with_subagents | 一至两项独立 SQL、filters、trials 和时间范围 | 两个验证子 Agent并行试跑，分别返回实际 datasetId 和核实依据，失败互不结束 |
+| choose_visuals | displayReason 说明各图的数据依据，或用 missingEvidence 记录待补查的问题 | 可选。Agent 按实际数据决定何时选图、继续探索或发布 |
+| publish_query_report | query、filters、blocks，可选 columnLabels、trials、timeBounds、timeRange、additionalTimePresets | 一份查询的脚本试跑、抽样和报表发布。时间快捷项默认显示昨天、最近3天、最近7天；用户明确要求时，additionalTimePresets 只能从工具枚举中追加。成功返回 reportId 和 version。若仅展示定义需修正，返回可复用的 datasetId |
+| trial_report_sql | sql、filters，可选 trials、timeBounds、timeRange、filterSources | 默认条件的 queryRef、datasetId、columns、preview（最多五行）、returnedRows、truncated、generatedAt；试跑失败返回原因 |
+| publish_report | datasetId、blocks，可选 summary、columnLabels、displayReason、additionalTimePresets | reportId、version、reportUrl、downloadUrl |
 | request_clarification | question: 确认可调筛选项、默认范围或统计口径的具体业务问题，单行纯文本，最多 500 字 | waiting_input，释放槽位、保留预算 |
 | revise_filter_controls | controls 按已有参数名指定 input、select（普通下拉）、searchSelect（展开后在下拉框内搜索）或 hidden，可选 only | 基于原查询和图表发布新版本，默认局部修改，only=true 时仅显示列出的可见控件 |
 
-修订时两个发布工具都支持 `replaceBlocks`。序号从 1 起，引用基础版本的组件。省略时追加，保留未点名的组件和各自的数据集；仅删除时使用 `publish_html_report` 并传空 blocks。
+修订时两个发布工具都支持 `replaceBlocks`。序号从 1 起，引用基础版本的组件。省略时追加，保留未点名的组件和各自的数据集；仅删除时使用 `publish_report` 并传空 blocks。
 
-脚本用 Python 子集定义 `def build_query(filters, available_tables)`，返回 `{"sql": sql, "parameters": binds}`。available_tables 是库名到实际授权表名数组的字典。脚本只能计算查询，不能连接数据库、访问文件或网络。单值绑定名称与筛选名称相同，多选逐个绑定为 name_0、name_1 等，用户值不得拼入 SQL。例如：
+删除组件、调整顺序或 width、改变图表类型、标题、字段名称、单位、状态样式和筛选控件时，直接复用基础版本的数据集和定义，不读取元数据、不重新执行 SQL，也不调用任何探索或验证子 Agent。只有新增字段、指标、统计口径、筛选数据源或数据集时才试跑受影响的查询；明确的新增要求不需要展示探索。
 
-```python
-def build_query(filters, available_tables):
-    sql = "SELECT v.id FROM biz.visits v"
-    params = {}
-    if filters["ports"]:
-        keys = []
-        for i, port in enumerate(filters["ports"]):
-            key = f"ports_{i}"
-            keys.append(":" + key)
-            params[key] = port
-        sql += " WHERE v.port IN (" + ", ".join(keys) + ")"
-    return {"sql": sql, "parameters": params}
-```
+在同一次 `publish_report` 里可用 `replaceDatasets` 将旧数据集绑定到已试跑的新数据集，用 `blocks` 追加图表、用 `controls` 配置筛选框。只改 SQL 条件时传空 blocks 即可保留原布局。修订可直接试跑 SQL，授权元数据由宿主按需读取。沿用基础版本筛选时，filters 可直接传 baseReport.currentFilters 或其中的相关参数。标记为 current 的参数沿用当前所选值及原有定义，显式提供定义可指定新默认值。
 
-示例 filters 为 `{"ports":{"label":"港口","type":"string","multiple":true,"default":[]}}`，trials 为 `[{"ports":["东港","西港"]}]`。type 支持 string、integer、number、boolean、date。可选单值用 null 表示全部，多选用 []；必填项声明 required=true。无筛选时传 filters={}。默认条件自动试跑，在一次 trials 中提交少量代表值，一组可以改变多项。后端从同类样例中抽测，重复成功的试跑可复用同一 datasetId。多选或跨月逻辑可以按实际业务场景取样。各组查询列及类型必须一致。脚本只能从 available_tables 选择动态表名，每次按实际日期选择完整月份；缺少需要的月份应报错。候选来源先用无筛选脚本查出 value、label 两列，将其 datasetId 填入主脚本的 filterSources。
+每份数据集保存一条只读 SQL。可选单值使用 `(:kind IS NULL OR kind = :kind)`，可选多选使用 `(:ports IS NULL OR port IN (:ports))`。用户值始终通过绑定进入查询。候选列表独立试跑 `SELECT id AS value, name AS label FROM 授权库.字典表`，主查询通过 filterSources 关联返回的 datasetId。逻辑月表写成 `库名.前缀`，时间参数声明在 timeBounds，服务端逐月校验覆盖和授权。
 
-summary 用 100 个字符以内的中文纯文本概括当前查询结果并给出相关优化建议，短句用空格分隔。columnLabels 是字段名到中文展示名称的映射。各数据集用含义明确的别名。两个发布工具的 page 可编写页面结构，支持 div、section、details、summary、h2、h3、p 和 <block ref="1"/>，分别引用最终组件编号。span 定义十二栏宽度，accent 可指定六位颜色值。页面会随控件修订和刷新沿用。blocks 决定组件类型和顺序。seriesField 将真实分类列映射为趋势图或柱状图的多个系列。table 的 columns 可以选择展示列及顺序。每项可以填写 kind、x、y、z、width，以及可选的中文 title 和 datasetId。kind 支持 metric、table、bar、horizontalBar、line、area、donut、pie、scatter、bubble、heatmap。环形图和饼图需要完整的非负分类数据，后端计算合计和占比。散点图用数值 x 和 y，气泡图额外用 z 表示非负大小，热力图用 x、y 作类别并用 z 表示强度。unit 可为指标和图表标注单位。指标卡可用 noteField 和 noteUnit 显示辅助数据。明细表可用 statusField 指定状态列，并在 statusColors 中按原值指定 normal、warning 或 danger。x、y 引用该组件所绑定的数据集字段。省略 datasetId 时使用工具的默认 datasetId。width 接受 1 至 12 的整数，也兼容原有宽度名称。需要明细时在相应位置放入 table。展示修订可复用 baseReport 的默认和附加数据集，以及概述和字段名称。数据引用必须属于当前任务或授权的基础报表。报表由可信模板渲染，页面标题及操作栏由宿主 WebView 管理。
+summary 用纯文本说明报表主要展示的数据、指标、维度、时间范围和筛选能力，不写当前值、峰值、排名、占比或原因分析。columnLabels 可给部分字段指定展示名称，其余沿用查询列名。各数据集用含义明确的别名。blocks 决定组件类型和顺序，width 指定十二栏布局。seriesField 将真实分类列映射为趋势图或柱状图的多个系列。table 的 columns 可以选择展示列及顺序。每项可以填写 kind、x、y、z、width，以及可选的中文 title 和 datasetId。kind 支持 metric、table、bar、horizontalBar、line、area、donut、pie、scatter、bubble、heatmap。环形图和饼图需要完整的非负分类数据，后端计算合计和占比。散点图用数值 x 和 y，气泡图额外用 z 表示非负大小，热力图用 x、y 作类别并用 z 表示强度。unit 可为指标和图表标注单位。指标卡可用 noteField 和 noteUnit 显示辅助数据。明细表可用 statusField 指定状态列，并在 statusColors 中按原值指定 normal、warning 或 danger。x、y 引用该组件所绑定的数据集字段。省略 datasetId 时使用工具的默认 datasetId。width 接受 1 至 12 的整数，也兼容原有宽度名称。最终展示审阅通过后才保存版本；审阅子 Agent可分页读取当前任务数据集，技术异常不结束父任务。报表由可信模板渲染，页面标题及操作栏由宿主 WebView 管理。
 
-只读业务 MySQL 和读写平台 MySQL 独立。授权按库/表/列配置，行权限通过管理员维护的受限视图及数据库账号实施，模型 WHERE 不是权限保障。HTML 先原子写入受控文件目录，事务再保存查询定义、快照、布局和相对路径；baseVersion 冲突拒绝覆盖并删除本次文件。
+只读业务 MySQL 和读写平台 MySQL 独立。授权按库/表/列配置，行权限通过管理员维护的受限视图及数据库账号实施。公开 JSON 先原子写入受控文件目录，再通过事务保存查询定义、布局和相对路径。baseVersion 冲突时删除本次文件。
 
 JSON 接口使用数字 code（等于 HTTP 状态码）、中文 message、data；列表使用顶层 rows。HTML 页面/下载与 SSE 是媒体端点，SSE data 帧内部仍使用统一响应格式。

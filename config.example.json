@@ -8,6 +8,16 @@
     "tracking": {"track_list": "*"}
   },
   "download": false,
+  "table_metadata": {
+    "business_a.orders_readonly": {
+      "description": "订单记录，可按下单时间统计金额，或关联客户资料。",
+      "columns": {"created_at": "下单时间。", "customer_id": "订单所属客户的标识。"},
+      "relations": [
+        {"column": "customer_id", "target_table": "business_b.customers_readonly", "target_column": "id",
+         "description": "展示客户名称时读取客户资料。", "cardinality": "many_to_one"}
+      ]
+    }
+  },
   "model_data_allowed": false,
   "context": "所有宿主用户共用的数据查询范围。由管理员填写指标口径、关联基数、金额单位与业务时区；本字段会发送给模型。"
 }

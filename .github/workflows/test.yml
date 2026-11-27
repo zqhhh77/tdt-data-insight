@@ -24,3 +24,4 @@ jobs:
       - run: uv run --locked ruff check server tests
       - run: uv run --locked ruff format --check server tests
       - run: uv run --locked pytest -q
+      - run: node --test tests/report-renderer.test.cjs

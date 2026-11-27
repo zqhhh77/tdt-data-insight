@@ -43,6 +43,9 @@ FUNCTIONS = {
     "CONCAT",
     "CONCAT_WS",
     "SUBSTRING",
+    "LEFT",
+    "RIGHT",
+    "REGEXP_LIKE",
     "TRIM",
     "YEAR",
     "MONTH",
@@ -69,6 +72,37 @@ FUNCTIONS = {
     "TIMESTAMPDIFF",
     "TIMESTAMP_DIFF",
     "CURRENT_DATE",
+}
+# MySQL HELP groups for aggregation, windows, dates, strings, comparison and numeric expressions.
+# Keep the checked catalog local so query validation needs no server metadata privileges.
+MYSQL_ANALYTIC_FUNCTIONS = set(
+    """
+ABS ACOS ADDDATE ADDTIME ASCII ASIN ATAN ATAN2 AVG BIN BIT_AND BIT_COUNT BIT_LENGTH BIT_OR BIT_XOR
+CAST CEIL CEILING CHARACTER_LENGTH CHAR_LENGTH COALESCE CONCAT CONCAT_WS CONV CONVERT CONVERT_TZ COS COT
+COUNT CRC32 CUME_DIST CURDATE CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURTIME DATE DATEDIFF DATE_ADD
+DATE_FORMAT DATE_SUB DAY DAYNAME DAYOFMONTH DAYOFWEEK DAYOFYEAR DEGREES DENSE_RANK ELT EXP EXPORT_SET
+EXTRACT FIELD FIND_IN_SET FIRST_VALUE FLOOR FORMAT FROM_BASE64 FROM_DAYS FROM_UNIXTIME GET_FORMAT
+GREATEST GROUP_CONCAT HEX HOUR IF IFNULL INSTR ISNULL JSON_ARRAYAGG JSON_OBJECTAGG LAG LAST_DAY LAST_VALUE
+LCASE LEAD LEAST LEFT LENGTH LN LOCALTIME LOCALTIMESTAMP LOCATE LOG LOG10 LOG2 LOWER LPAD LTRIM MAKEDATE
+MAKETIME MAKE_SET MAX MICROSECOND MID MIN MINUTE MOD MONTH MONTHNAME NOW NTH_VALUE NTILE NULLIF OCT
+OCTET_LENGTH ORD PERCENT_RANK PERIOD_ADD PERIOD_DIFF PI POSITION POW POWER QUARTER QUOTE RADIANS RAND
+RANK REGEXP_INSTR REGEXP_LIKE REGEXP_REPLACE REGEXP_SUBSTR REVERSE RIGHT ROUND ROW_NUMBER RPAD RTRIM
+SECOND SEC_TO_TIME SIGN SIN SOUNDEX SPACE SQRT STD STDDEV STDDEV_POP STDDEV_SAMP STRCMP STR_TO_DATE
+SUBDATE SUBSTR SUBSTRING SUBSTRING_INDEX SUBTIME SUM SYSDATE TAN TIMEDIFF TIMESTAMPADD TIMESTAMPDIFF
+TIME_FORMAT TIME_TO_SEC TO_BASE64 TO_DAYS TO_SECONDS TRIM TRUNCATE UCASE UNHEX UNIX_TIMESTAMP UPPER
+UTC_DATE UTC_TIME UTC_TIMESTAMP VARIANCE VAR_POP VAR_SAMP WEEK WEEKDAY WEEKOFYEAR WEIGHT_STRING YEAR YEARWEEK
+""".split()
+)
+BLOCKED_FUNCTIONS = {
+    "LOAD_FILE",
+    "SLEEP",
+    "BENCHMARK",
+    "GET_LOCK",
+    "RELEASE_LOCK",
+    "RELEASE_ALL_LOCKS",
+    "MASTER_POS_WAIT",
+    "SOURCE_POS_WAIT",
+    "WAIT_FOR_EXECUTED_GTID_SET",
 }
 SAFE_NODES = {
     "Select",
@@ -162,7 +196,12 @@ DENIED_NODES = {
 }
 
 
-def validate(sql: str, parameters: dict, tables: dict):
+class QueryDefinitionError(Failure):
+    """The proposed SQL must be corrected before it can run."""
+
+
+def validate(sql: str, parameters: dict, tables: dict, *, native_functions=None):
+    catalog = MYSQL_ANALYTIC_FUNCTIONS if native_functions is None else native_functions
     if len(sql) > 20000 or any(marker in sql for marker in ("/*", "--", "#", "@", "\\")):
         raise Failure("查询包含不允许的语法")
     try:
@@ -172,37 +211,32 @@ def validate(sql: str, parameters: dict, tables: dict):
         tree = statements[0]
         if any(node.__class__.__name__ in DENIED_NODES for node in tree.walk()):
             raise Failure("查询违反只读策略", 403)
-        if any(not isinstance(node, exp.Func) and type(node).__name__ not in SAFE_NODES for node in tree.walk()):
-            raise Failure("查询包含尚未批准的语法", 403)
-        for select in tree.find_all(exp.Select):
-            for projection in select.expressions:
-                for node in projection.walk():
-                    # A comparison with a column produces a boolean, including in conditional counts.
-                    if isinstance(node, (exp.Placeholder, exp.Literal)) and isinstance(node.parent, exp.EQ):
-                        if isinstance(node.parent.left, exp.Column) or isinstance(node.parent.right, exp.Column):
-                            continue
-                    if isinstance(node, exp.Placeholder):
-                        raise Failure("不允许将绑定参数直接输出为报表数据")
-                    if isinstance(node, exp.Literal) and node.is_string:
-                        if not isinstance(node.parent, exp.TimeToStr) or not re.fullmatch(
-                            r"[%YymdHMSWwVvuXx /:.-]{1,40}", node.this
-                        ):
-                            raise Failure("不允许将自由文本常量输出为报表数据")
+        for node in tree.walk():
+            if not isinstance(node, exp.Func) and type(node).__name__ not in SAFE_NODES:
+                raise QueryDefinitionError(f"查询暂不支持此语法（{type(node).__name__}），请改写表达式", 403)
         if any(node.args.get("recursive") for node in tree.find_all(exp.With)):
             raise Failure("暂不允许递归查询")
         for function in tree.find_all(exp.Func):
             if isinstance(function, (exp.And, exp.Or)):
                 continue
             name = function.name.upper() if isinstance(function, exp.Anonymous) else function.sql_name()
+            native = None
             if name not in FUNCTIONS:
+                spelling = re.match(r"([A-Z][A-Z0-9_]*)\(", function.sql(dialect="mysql"), re.I)
+                native = spelling.group(1).upper() if spelling else name
+            if (
+                name in BLOCKED_FUNCTIONS
+                or native in BLOCKED_FUNCTIONS
+                or (name not in FUNCTIONS and native not in catalog)
+            ):
                 function_name = name if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name) else "未知"
-                raise Failure(f"查询使用了未经批准的函数（{function_name}）", 403)
+                raise QueryDefinitionError(f"查询使用了未经批准的函数（{function_name}）", 403)
         sources = []
         for scope in traverse_scope(tree):
             for source in scope.sources.values():
                 if isinstance(source, exp.Table):
                     if source.catalog or not source.db or source.name not in tables.get(source.db, {}):
-                        raise Failure("查询对象不在授权范围内，必须使用库名和表名", 403)
+                        raise QueryDefinitionError("查询对象不在授权范围内，必须使用库名和表名", 403)
                     sources.append(source)
         if not sources:
             raise Failure("查询必须使用授权业务数据")
@@ -215,7 +249,7 @@ def validate(sql: str, parameters: dict, tables: dict):
                 tree, dialect="mysql", schema=schema, validate_qualify_columns=True, quote_identifiers=True
             )
         except sqlglot.errors.SqlglotError:
-            raise Failure("字段不在授权范围内或无法确定归属", 403) from None
+            raise QueryDefinitionError("字段不在授权范围内或无法确定归属，请核对元数据中的列名和表别名", 403) from None
         for column in qualified.find_all(exp.Column):
             if column.is_star:
                 raise Failure("字段授权校验失败", 403)
@@ -223,8 +257,12 @@ def validate(sql: str, parameters: dict, tables: dict):
             if not IDENTIFIER.fullmatch(name):
                 raise Failure("请使用简短的字段别名")
         names = [node.name for node in qualified.find_all(exp.Placeholder)]
-        if set(names) != set(parameters) or any(not IDENTIFIER.fullmatch(key) for key in parameters):
-            raise Failure("查询参数不匹配")
+        if any(not IDENTIFIER.fullmatch(key) for key in parameters):
+            raise Failure("查询参数名称须为合法标识符")
+        if set(names) != set(parameters):
+            missing = "、".join(sorted(set(names) - set(parameters))) or "无"
+            unused = "、".join(sorted(set(parameters) - set(names))) or "无"
+            raise Failure(f"查询参数不匹配：SQL 缺少绑定值的参数：{missing}；传入但 SQL 未使用的参数：{unused}")
         if any(
             not isinstance(value, (str, int, float, bool, type(None)))
             or isinstance(value, str)

@@ -1,17 +1,20 @@
 "use strict";
 const $ = id => document.getElementById(id);
+const serviceRoot = new URL("../", document.currentScript.src);
+const serviceUrl = path => new URL(path.slice(1), serviceRoot).href;
 let taskId = null, reportId = null, version = null, source = null, poll = null, timer = null, generation = 0;
 let current = null, eventId = 0, started = 0, clockOffset = 0, lastHeartbeat = 0, lastConfirmed = 0;
 let streamConnected = false, pollFailed = false;
 const history = new Map();
-let refreshOptions = null, reportSelection = 0;
-let reportPort, frameRefresh;
+const activityCards = new Map(), activityGroups = new Map(), messageItems = new Map();
+let renderedReport = null, reportSelection = 0;
+let pendingRefresh;
 const terminal = new Set(["completed", "failed", "cancelled"]);
 
 async function api(path, body) {
   let response;
   try {
-    response = await fetch(path, {method: body === undefined ? "GET" : "POST", credentials: "same-origin", signal: AbortSignal.timeout(15000), headers: {"Content-Type": "application/json"}, body: body === undefined ? undefined : JSON.stringify(body)});
+    response = await fetch(serviceUrl(path), {method: body === undefined ? "GET" : "POST", credentials: "same-origin", signal: AbortSignal.timeout(15000), headers: {"Content-Type": "application/json"}, body: body === undefined ? undefined : JSON.stringify(body)});
   } catch { throw new Error("暂时无法连接服务，请检查网络后重试"); }
   let result;
   try { result = await response.json(); } catch { throw new Error("暂时无法读取服务响应，请稍后重试"); }
@@ -41,95 +44,45 @@ async function listReports() {
   if (!result.rows.length) $("reports").textContent = "还没有报表，提交一个分析问题开始。";
   return result.rows;
 }
-async function showReport(id, rev) {
+async function showReport(id, rev, snapshot, refreshCurrent = false) {
   const selection = ++reportSelection;
-  reportId = id; version = rev; $("report-panel").hidden = false; $("version").textContent = `版本 ${rev}`;
-  reportPort?.close();
-  frameRefresh = null;
-  $("refresh-form").hidden = false;
-  $("preview").onload = () => {
-    if (selection !== reportSelection) return;
-    const channel = new MessageChannel();
-    reportPort = channel.port1;
-    reportPort.onmessage = async ({data}) => {
-      if (selection !== reportSelection || !data) return;
-      if (data.type === "ready") { $("refresh-form").hidden = true; return; }
-      try {
-        if (data.type === "choices") {
-          const params = new URLSearchParams({v: rev, datasetId: data.datasetId, parameter: data.parameter, search: data.search});
-          const result = await api(`/api/reports/${encodeURIComponent(id)}/filter-choices?${params}`);
-          channel.port1.postMessage({type: "choicesResult", requestId: data.requestId, rows: result.rows});
-        } else if (data.type === "refresh" && !frameRefresh) {
-          frameRefresh = {requestId: data.requestId};
-          const {filters, timeRange, dateFormat} = data.changes;
-          const result = await submit(`/api/reports/${encodeURIComponent(id)}/refresh`, {baseVersion: rev, filters, timeRange, dateFormat});
+  reportId = id; version = rev;
+  $("report-panel").hidden = false;
+  $("version").textContent = `版本 ${rev}`;
+  $("screen").href = serviceUrl("/assets/preview.html?" + new URLSearchParams({reportId: id, v: rev, screen: "1"}));
+  $("download").href = serviceUrl(`/api/reports/${encodeURIComponent(id)}/download?v=${rev}`);
+  const root = $("report-view");
+  pendingRefresh?.reject(new Error("已切换报表版本"));
+  pendingRefresh = null;
+  if (!refreshCurrent) {
+    renderedReport?.unmount();
+    renderedReport = null;
+  }
+  const path = `/api/reports/${encodeURIComponent(id)}`;
+  const adapters = {
+    async choices(datasetId, parameter, search) {
+      const params = new URLSearchParams({v: rev, datasetId, parameter, search});
+      return (await api(`${path}/filter-choices?${params}`)).rows;
+    },
+    refresh(changes) {
+      if (pendingRefresh) return Promise.reject(new Error("报表正在刷新"));
+      return new Promise((resolve, reject) => {
+        const pending = {resolve, reject};
+        pendingRefresh = pending;
+        submit(`${path}/refresh`, {...changes, baseVersion: rev}).then(result => {
           if (selection !== reportSelection) return;
-          frameRefresh.taskId = result.data.taskId;
-          await track(result.data.taskId, result.data);
-        }
-      } catch (err) {
-        if (selection === reportSelection && data.type === "refresh") frameRefresh = null;
-        channel.port1.postMessage({type: "error", requestId: data.requestId, message: err.message});
-      }
-    };
-    $("preview").contentWindow.postMessage({type: "tdt.report.connect.v1", reportId: id, version: rev}, "*", [channel.port2]);
-  };
-  $("preview").src = `/reports/${encodeURIComponent(id)}?v=${rev}`;
-  $("download").href = `/api/reports/${encodeURIComponent(id)}/download?v=${rev}`;
-  refreshOptions = null;
-  $("filters").replaceChildren();
-  $("refresh").disabled = true;
-  try {
-    const result = await api(`/api/reports/${encodeURIComponent(id)}/refresh-options?v=${rev}`);
-    if (selection !== reportSelection) return;
-    drawFilters(result.data);
-    refreshOptions = result.data;
-    $("refresh").disabled = false;
-  } catch (err) {
-    if (selection === reportSelection) error(err);
-  }
-}
-function addControl(text, element) {
-  const label = document.createElement("label");
-  label.append(text, element);
-  $("filters").append(label);
-}
-function drawFilters(options) {
-  const shared = new Map();
-  for (const dataset of options.datasets) {
-    for (const [name, original] of Object.entries(dataset.parameters)) {
-      const title = dataset.labels?.[name];
-      const bound = dataset.timeBounds.indexOf(name);
-      // Only explicitly labelled conditions with the same initial value and time role are shared.
-      const uniqueLabel = title && Object.values(dataset.labels).filter(label => label === title).length === 1;
-      const key = JSON.stringify(uniqueLabel ? [title, original, bound] : [dataset.datasetId, name]);
-      let field = shared.get(key);
-      if (!field) {
-        const input = document.createElement(typeof original === "boolean" ? "select" : "input");
-        if (typeof original === "boolean") {
-          input.add(new Option("是", "true"));
-          input.add(new Option("否", "false"));
-        }
-        if (typeof original === "number") { input.type = "number"; input.step = "any"; input.required = true; }
-        input.value = String(original);
-        field = {input, original, bound, bindings: []};
-        shared.set(key, field);
-        addControl(title || name, input);
-      }
-      field.bindings.push([dataset.datasetId, name]);
+          pending.taskId = result.data.taskId;
+          return track(pending.taskId, result.data, {reportId: id, version: rev});
+        }).catch(err => { if (pendingRefresh === pending) pendingRefresh = null; reject(err); });
+      });
     }
-  }
-  options.fields = [...shared.values()];
-  if (options.fields.some(field => field.bound >= 0)) {
-    const mode = document.createElement("select");
-    mode.add(new Option("固定时间", "fixed")); mode.add(new Option("近七天", "last7Days"));
-    mode.value = options.timeRange;
-    const toggle = () => {
-      for (const field of options.fields) field.input.disabled = field.bound >= 0 && mode.value === "last7Days";
-    };
-    toggle(); mode.onchange = toggle; options.mode = mode;
-    addControl("时间范围", mode);
-  }
+  };
+  try {
+    const report = snapshot || (await api(`${path}/view?v=${rev}`)).data;
+    if (selection !== reportSelection) return;
+    if (renderedReport) renderedReport.updateReport(report, adapters);
+    else renderedReport = mountReport(root, report, adapters);
+  } catch (err) { if (selection === reportSelection) error(err); }
 }
 function duration(milliseconds) {
   const seconds = Math.max(0, Math.floor(milliseconds / 1000));
@@ -140,9 +93,57 @@ function resultNote(data) {
   if (data.truncated) return `已接收 ${data.returnedRows} 行，结果达到限制，不能作为全量统计。`;
   return data.returnedRows === 0 ? "本次查询返回 0 行，报表会保留空结果说明。" : `本次查询返回 ${data.returnedRows} 行。`;
 }
+const activityStatus = {queued: "等待执行", running: "执行中", succeeded: "已完成", failed: "未完成", cancelled: "已取消"};
+
+function updateActivity(activity) {
+  let card = activityCards.get(activity.activityId);
+  if (!card) {
+    let host = $("task-activities");
+    if (activity.parentActivityId) {
+      let group = activityGroups.get(activity.parentActivityId);
+      if (!group) {
+        const details = document.createElement("details"), summary = document.createElement("summary");
+        const body = document.createElement("div");
+        details.open = true;
+        details.append(summary, body); host.append(details);
+        group = {summary, body, statuses: new Map()};
+        activityGroups.set(activity.parentActivityId, group);
+      }
+      host = group.body;
+    }
+    const node = document.createElement("div"), title = document.createElement("span"), state = document.createElement("span");
+    node.className = "query-activity";
+    node.append(title, state); host.append(node);
+    card = {node, title, state}; activityCards.set(activity.activityId, card);
+  }
+  const text = [activity.attempt > 1 && "第 " + activity.attempt + " 次尝试",
+    activityStatus[activity.status] || activity.status,
+    Number.isInteger(activity.returnedRows) && activity.returnedRows + " 行",
+    activity.truncated && "结果已截断", activity.detail].filter(Boolean).join(" · ");
+  if (card.title.textContent !== activity.title) card.title.textContent = activity.title;
+  if (card.state.textContent !== text) card.state.textContent = text;
+  card.node.dataset.state = activity.status;
+  const group = activityGroups.get(activity.parentActivityId);
+  if (group && group.statuses.get(activity.activityId) !== activity.status) {
+    group.statuses.set(activity.activityId, activity.status);
+    const states = [...group.statuses.values()];
+    group.summary.textContent = "本批查询 · 已完成 " + states.filter(s => s === "succeeded").length + "/" + states.length;
+  }
+}
+
+function updateMessage(item) {
+  if (!item?.id) return;
+  let node = messageItems.get(item.id);
+  if (!node) {
+    node = document.createElement("p");
+    $("task-messages").append(node); messageItems.set(item.id, node);
+  }
+  const text = (item.role === "user" ? "你：" : "助手：") + item.text;
+  if (node.textContent !== text) node.textContent = text;
+}
 function updateHistory(data) {
   let changed = false;
-  for (const item of [...(data.history || []), data]) {
+  for (const item of data.schemaVersion === 2 && data.history ? data.history : [...(data.history || []), data]) {
     if (!item.eventId || history.has(item.eventId)) continue;
     history.set(item.eventId, item); changed = true;
   }
@@ -156,7 +157,8 @@ function updateHistory(data) {
     const li = document.createElement("li"), time = document.createElement("time"), text = document.createElement("span");
     time.dateTime = new Date(item.phaseStartedAtEpoch * 1000).toISOString();
     time.textContent = item.phaseStartedAt;
-    text.textContent = [item.message, resultNote(item)].filter(Boolean).join(" · ");
+    const exploration = ["scope_analysis", "explore", "choose_visuals"].includes(item.phase);
+    text.textContent = [item.message, exploration && item.detail, resultNote(item)].filter(Boolean).join(" · ");
     li.append(time, text); timeline.append(li);
   }
   if (nearBottom) timeline.scrollTop = timeline.scrollHeight;
@@ -186,15 +188,26 @@ function updateConnection() {
 }
 async function status(data, id, epoch) {
   if (taskId !== id || generation !== epoch || data.taskId !== id) return;
-  updateHistory(data);
   if (data.eventId < eventId || current && terminal.has(current.status)) return;
+  if (data.schemaVersion === 2) {
+    for (const activity of data.activities || []) updateActivity(activity);
+    for (const item of data.messages || []) updateMessage(item);
+    if (data.type === "activity.updated" || data.type === "message.upserted") {
+      if (data.type === "activity.updated") updateActivity(data.activity);
+      else updateMessage(data.item);
+      eventId = data.eventId;
+      return;
+    }
+    updateMessage(data.conversationMessage);
+  }
+  updateHistory(data);
   const same = current && data.eventId === eventId;
-  eventId = data.eventId || eventId; current = {...current, ...data};
+  eventId = data.eventId || eventId; current = data;
   if (data.createdAt) {
     started = data.createdAtEpoch * 1000;
     if (data.serverTime) clockOffset = data.serverTimeEpoch * 1000 - Date.now();
   }
-  if (!same) {
+  if (!same || data.schemaVersion === 2) {
     $("phase").textContent = data.message;
     $("phase-detail").textContent = [data.detail, resultNote(data)].filter(Boolean).join(" ");
   }
@@ -210,19 +223,31 @@ async function status(data, id, epoch) {
   updateClock(); updateConnection();
   if (terminal.has(data.status)) {
     stop();
-    if (frameRefresh?.taskId === id && data.status !== "completed") {
-      reportPort.postMessage({type: "error", requestId: frameRefresh.requestId, message: data.message});
-      frameRefresh = null;
+    sessionStorage.removeItem("tdt-task-base");
+    const refreshCurrent = pendingRefresh?.taskId === id && reportId === data.reportId;
+    if (pendingRefresh?.taskId === id) {
+      if (data.status === "completed") pendingRefresh.resolve();
+      else pendingRefresh.reject(new Error(data.message));
+      pendingRefresh = null;
     }
     if (data.status === "completed" && data.reportId) {
-      showReport(data.reportId, data.version);
+      const url = new URL(location.href);
+      if (url.searchParams.get("reportId") === data.reportId) {
+        url.searchParams.set("v", data.version);
+        window.history.replaceState(null, "", url);
+      }
+      showReport(data.reportId, data.version, data.report, refreshCurrent);
       try { await listReports(); } catch { if (generation === epoch) error(new Error("报表已完成，最近报表列表暂时未能更新")); }
     }
   }
 }
-async function track(id, initial) {
+async function track(id, initial, base) {
+  if (base) sessionStorage.setItem("tdt-task-base", JSON.stringify({...base, taskId: id}));
+  else if (sessionStorage.getItem("tdt-task") !== id) sessionStorage.removeItem("tdt-task-base");
   stop(); taskId = id; const epoch = ++generation; sessionStorage.setItem("tdt-task", id);
   current = null; eventId = 0; started = 0; clockOffset = 0; history.clear();
+  activityCards.clear(); activityGroups.clear(); messageItems.clear();
+  $("task-activities").replaceChildren(); $("task-messages").replaceChildren();
   lastHeartbeat = 0; lastConfirmed = 0; streamConnected = false; pollFailed = false;
   $("timeline").replaceChildren(); $("phase-detail").textContent = ""; $("connection").textContent = "";
   $("phase").textContent = "正在获取任务状态"; $("cancel").hidden = true; $("clarify").hidden = true;
@@ -233,7 +258,7 @@ async function track(id, initial) {
     if (checking || generation !== epoch || accessLost) return;
     checking = true;
     try {
-      const result = await api(`/api/report-tasks/${id}`);
+      const result = await api(`/api/report-tasks/${id}?eventVersion=2`);
       if (generation !== epoch) return;
       lastConfirmed = Date.now(); pollFailed = false;
       await status(result.data, id, epoch);
@@ -252,7 +277,7 @@ async function track(id, initial) {
   const connect = () => {
     if (generation !== epoch || accessLost || current && (terminal.has(current.status) || current.status === "waiting_input")) return;
     if (source) source.close();
-    const connection = new EventSource(`/api/report-tasks/${id}/events?cursor=${eventId}`);
+    const connection = new EventSource(serviceUrl(`/api/report-tasks/${id}/events?eventVersion=2` + (current ? `&cursor=${eventId}` : "")));
     source = connection; lastHeartbeat = Date.now(); streamConnected = false;
     const valid = () => generation === epoch && source === connection;
     const receive = event => {
@@ -266,7 +291,7 @@ async function track(id, initial) {
     connection.onopen = () => { if (valid()) { lastHeartbeat = Date.now(); streamConnected = true; updateConnection(); } };
     connection.onerror = () => { if (valid()) { streamConnected = false; updateConnection(); } };
   };
-  if (initial) { lastConfirmed = Date.now(); await status(initial, id, epoch); }
+  if (initial?.schemaVersion === 2) { lastConfirmed = Date.now(); await status(initial, id, epoch); }
   else await check();
   if (generation !== epoch || accessLost || current && terminal.has(current.status)) return;
   connect(); poll = setInterval(check, 5000);
@@ -291,15 +316,20 @@ async function enter() {
   $("new-category").hidden = Boolean(categories.rows.length);
   $("new-category").required = !categories.rows.length;
   const reports = await listReports();
+  const previous = sessionStorage.getItem("tdt-task");
   const requested = new URLSearchParams(location.search).get("reportId");
   if (requested) {
     const report = reports.find(row => row.reportId === requested)
       || (await api(`/api/reports/${encodeURIComponent(requested)}/refresh-options`)).data;
-    await showReport(requested, report.version);
+    const selected = Number(new URLSearchParams(location.search).get("v"));
+    await showReport(requested, Number.isSafeInteger(selected) && selected > 0 ? selected : report.version);
+    const base = JSON.parse(sessionStorage.getItem("tdt-task-base") || "null");
+    if (previous && base?.taskId === previous && base.reportId === requested &&
+        (!(selected > 0) || base.version === version)) await track(previous);
     $("report-panel").scrollIntoView({block: "start"});
     return;
   }
-  const previous = sessionStorage.getItem("tdt-task"); if (previous) await track(previous);
+  if (previous) await track(previous);
 }
 form("ask", async () => {
   if ($("category").disabled) {
@@ -311,25 +341,16 @@ form("ask", async () => {
   const result = await submit("/api/report-tasks", {instruction: $("question").value, categoryId: $("category").value});
   await track(result.data.taskId, result.data);
 });
-form("revise", async () => { const result = await submit(`/api/reports/${reportId}/revisions`, {instruction: $("instruction").value, baseVersion: version}); await track(result.data.taskId, result.data); });
-form("clarify", async () => { const result = await api(`/api/report-tasks/${taskId}/answer`, {answer: $("answer").value}); $("answer").value = ""; await track(taskId, result.data); });
-form("refresh-form", async () => {
-  if (refreshOptions?.version !== version) throw new Error("请重新打开报表后刷新");
-  const payload = {baseVersion: version, filters: Object.create(null)};
-  for (const {input, original, bindings} of refreshOptions.fields) {
-    if (input.disabled || input.value === String(original)) continue;
-    const value = typeof original === "boolean" ? input.value === "true" :
-      typeof original === "number" ? input.valueAsNumber : input.value;
-    for (const [id, name] of bindings) (payload.filters[id] ??= Object.create(null))[name] = value;
-  }
-  if (refreshOptions.mode) payload.timeRange = refreshOptions.mode.value;
-  const result = await submit(`/api/reports/${reportId}/refresh`, payload);
-  await track(result.data.taskId, result.data);
+form("revise", async () => {
+  const base = {reportId, version};
+  const result = await submit(`/api/reports/${reportId}/revisions`, {instruction: $("instruction").value, baseVersion: version});
+  await track(result.data.taskId, result.data, base);
 });
+form("clarify", async () => { const result = await api(`/api/report-tasks/${taskId}/answer`, {answer: $("answer").value}); $("answer").value = ""; await track(taskId, result.data); });
 $("cancel").onclick = async () => {
   const id = taskId, epoch = generation;
   $("cancel").disabled = true; $("cancel").textContent = "正在发送取消请求…";
-  try { const result = await api(`/api/report-tasks/${id}/cancel`, {}); await status(result.data, id, epoch); }
+  try { await api(`/api/report-tasks/${id}/cancel`, {}); await status((await api(`/api/report-tasks/${id}?eventVersion=2`)).data, id, epoch); }
   catch (err) { if (generation === epoch) { $("cancel").disabled = false; $("cancel").textContent = "取消任务"; error(err); } }
 };
 window.addEventListener("pagehide", stop);

@@ -1,371 +1,465 @@
-# 报表 API 与 WebView 对接
+# 报表页面 JSON API 对接文档
 
-## 访问与响应
+后端负责生成页面定义、执行各数据集的 SQL、保存版本，通过 HTTP 返回页面 JSON。独立前端项目持有模板、主题和组件实现，读取响应中的 `data`，按 `blocks[].kind` 选择自己的组件。使用 amis 的项目可在前端将这些业务块映射为 amis 组件。页面协议中的字段以及请求示例适用于任何前端框架。
 
-- 浏览器通过同源地址访问接口。身份由可信反向代理注入 `X-User-Id`。`GET /api/identity` 的 `data` 为 `{ "userId": "alice", "canDownload": true }`。
-- 正常请求统一返回 HTTP `200`。JSON 的 `code` 是数字，与 HTTP 状态码一致，`message` 使用中文。普通响应使用 `data`，无业务数据时返回 `data: null`。列表使用顶层 `rows`，确实提供分页总数时才带 `total`。
-- HTML 预览、HTML 下载和任务 SSE 使用各自的媒体类型。请求建立前的 HTTP 错误仍使用统一 JSON 响应。SSE 的 `data:` 消息内是 JSON 响应体。
-- 报表、版本和任务受创建人及当前数据权限约束。类别按账号隔离。下文的 `{reportId}`、`{categoryId}` 和 `{taskId}` 都使用接口返回的实际值。
-- 下文路径及 SSE 返回的 `reportUrl` 均相对于报表服务根路径。若宿主挂载在 `/data-insight`，HTTP、EventSource、iframe 和下载地址均使用该前缀，例如 `/data-insight/reports/{reportId}?v=3`。
+分类和报表由已认证用户共享。用户可使用其他用户创建的分类生成报表，并在当前数据权限范围内查看、修订和发布报表。删除分类或报表由对应的创建者操作。`/api/report-tasks` 的列表、详情、进度和操作按提交人隔离。报表对话展示已保存版本的历史，进行中和未生成版本的修订消息仅对提交人可见。
 
-```json
-{ "code": 200, "message": "操作成功", "data": null }
-```
+## 页面 JSON 契约
 
-```json
-{ "code": 200, "message": "查询成功", "rows": [] }
-```
-
-### 展示时间与计时字段
-
-`updated`、`createdAt`、`phaseStartedAt` 和 `serverTime` 使用 `yyyy-MM-dd HH:mm:ss` 字符串，时区由后端 `TDT_TIME_ZONE` 指定，默认 `Asia/Shanghai`。任务快照、`history` 和 SSE 事件同时提供已有时间字段对应的 `createdAtEpoch`、`phaseStartedAtEpoch` 或 `serverTimeEpoch`。展示直接使用字符串，计算耗时、阶段等待和时钟偏差使用对应的 Unix 秒字段。新生成或刷新的报表 HTML 页脚也采用该时区和格式。
-
-## 类别管理
-
-| 方法与路径 | 请求体 | 成功响应 |
-| --- | --- | --- |
-| `GET /api/report-categories` | 无 | `200`，`rows: [{ categoryId, name }]`。按名称排序 |
-| `POST /api/report-categories` | `{ "name": "订单统计" }` | `200`，`data: { categoryId, name }` |
-| `PUT /api/report-categories/{categoryId}` | `{ "name": "月度订单" }` | `200`，`data: { categoryId, name }` |
-| `DELETE /api/report-categories/{categoryId}` | 无 | `200`，`data: null` |
-| `PUT /api/reports/{reportId}/category` | `{ "categoryId": "目标类别ID" }` | `200`，`data: null` |
-
-- `categoryId` 是 32 位小写十六进制字符串。使用 `name` 展示类别，使用 `categoryId` 关联报表。名称会去掉首尾空白，长度为 1 至 80 字符，同一账号内名称唯一。
-- 重名返回 `409`。当前账号查不到类别或报表时返回 `500`。类别仍有关联报表，或存在排队、运行、等待补充的生成任务时，删除返回 `409`。报表移到其他类别后可重新请求删除。改名保留关联，移动报表保留其所有版本与生效版本。
-- 没有可选类别时，先创建类别。历史报表升级后会归入各自账号的「未分类」。
-
-## 创建报表与追踪任务
-
-向 `POST /api/report-tasks` 提交已选类别和分析问题，`categoryId` 为必填项。
-
-```json
-{
-  "categoryId": "a8f3d9c74c204223b29e354ed66c28a1",
-  "instruction": "按月汇总今年的订单金额",
-  "idempotencyKey": "d37141e6-f700-4ef9-af78-9eee6f35174e"
-}
-```
-
-`instruction` 长度为 1 至 4000 字符。`idempotencyKey` 长度为 8 至 80 字符。同一请求重试时复用原键，后端返回相同的 `taskId` 和 `sessionId`。新请求使用新键。同一键提交不同内容，包括更换类别，会返回 `409`。
-
-| 方法与路径 | 用途 |
-| --- | --- |
-| `POST /api/report-tasks` | `200` 受理，`data` 为任务快照，包含后端生成的 `taskId` 和 `sessionId` |
-| `GET /api/report-tasks/{taskId}` | `200`，`data` 为最新任务快照 |
-| `GET /api/report-tasks/{taskId}/events` | `text/event-stream`，用于接收 AI 消息、任务进度和已生成的 HTML |
-| `POST /api/report-tasks/{taskId}/answer` | 传 `{ "answer": "补充内容" }`，`200` 返回任务快照。补充内容长度为 1 至 2000 字符 |
-| `POST /api/report-tasks/{taskId}/cancel` | `200` 返回任务快照。以快照状态判断取消是否完成 |
-
-生成、修订、刷新、补充和取消返回 `200` 表示请求已受理。用 `data.status` 或 SSE 判断处理结果。
-
-当 `status=queued` 时，展示服务端的 `message` 和 `detail`。`queueReason` 为 `ready` 表示已可领取，`capacity` 表示全局执行名额已满，`running`、`waiting_input`、`queued` 分别表示同一会话的前序任务正在运行、等待补充、排队。等待原因变化时服务端会生成新的 `eventId`，轮询和 SSE 都会更新。旧历史事件可能缺少该字段。
-
-模型发起请求时进入 `model`，收到首个流式响应片段后进入 `model_stream`。脚本生成 SQL 时进入 `sandbox`。实际查询依次报告 `validate`、`plan`、`query`、`reading`，前提是该步确实执行。满足发布条件后进入 `render`、`publish`。若达到部署配置的模型或工具调用次数上限，失败阶段分别为 `model_limit` 或 `tool_limit`。
-
-模型一轮回复结束后，任务仍需发布或追问时，`action_required` 表示 Worker 正在让模型继续调用工具。工具执行出现未预期异常时，失败事件使用 `phase=tool_error`，带有 `failedTool` 和 `exceptionType`。工具报告的依赖故障使用 `phase=unavailable`，事件中的 `failedTool` 标明调用位置。
-
-### 通过 SSE 接收进度和 AI 输出
-
-创建、修订、刷新提交成功后，用 `taskId` 建立同源 `EventSource`，订阅 `/api/report-tasks/{taskId}/events?cursor=0`。任务进度、用户与模型的对话、生成的报表 HTML 都通过这条 SSE 连接接收。使用 `phase`、`message` 和 `detail` 展示进度，使用 `conversationMessage` 展示对话。
-
-| SSE 事件 | 前端处理 |
-| --- | --- |
-| `snapshot` | 读取完整任务状态和最近 20 条 `history`。处理其中的 `conversationMessage` 后，终态时关闭 `EventSource` |
-| `progress` | 按 `eventId` 应用状态变化。出现 `conversationMessage` 时，按消息的 `id` 去重并展示 |
-| `heartbeat` | 更新连接活跃时间。`data` 包含 `taskId`、`serverTime` 和 `serverTimeEpoch` |
-| `unavailable` | `data.retryable` 为 `true` 时允许重连，为 `false` 时关闭连接并展示中文 `message` |
-
-SSE 建立成功时 HTTP 状态为 `200`，流内的 `code` 同样为 `200`。流中故障通过 `unavailable` 和 `data.retryable` 表达。连接建立前遇到权限或服务错误时返回统一 JSON，可用普通任务快照接口读取具体状态码。
-
-`conversationMessage` 包含 `id`、`role`、`kind` 和 `text`，每条消息以完整文本发送。按 `role` 渲染用户和助手气泡，`text` 按纯文本展示。`assistantMessage` 仍可用于读取助手消息，其 `id` 与对应的 `conversationMessage` 相同。
-
-| `role` | `kind` | 发送时机 |
-| --- | --- | --- |
-| `user` | `instruction` | 首次问题或修订要求已保存 |
-| `assistant` | `clarification` | 模型要求补充关键口径 |
-| `user` | `answer` | 用户的补充回答已保存 |
-| `assistant` | `report` | 报表版本已保存，可以展示概述和 HTML |
-
-报表生成事件示例中的字段为节选。
-
-```text
-id: 42
-event: progress
-data: {"code":200,"message":"状态更新","data":{"eventId":42,"taskId":"任务ID","sessionId":"会话ID","status":"completed","reportId":"报表ID","version":2,"conversationMessage":{"id":"消息ID","role":"assistant","kind":"report","text":"已生成报表版本。订单金额主要集中在两个月 建议核查这两个月的大额订单"},"html":"<!doctype html><html lang=\"zh-CN\"><p>报表内容</p></html>","reportUrl":"/reports/报表ID?v=2"}}
-```
-
-`status` 可为 `queued`、`running`、`waiting_input`、`completed`、`failed` 或 `cancelled`。收到 `waiting_input` 时展示提问并保留连接。通过 `POST /api/report-tasks/{taskId}/answer` 提交后，在同一流上继续接收进度。任务进入 `completed`、`failed` 或 `cancelled` 后，服务端发送终态快照并结束流。
-
-每条连接的首个 `completed` 事件携带 `data.html` 和 `data.reportUrl`。前者是本次任务保存的完整 HTML，可以直接赋给带 `sandbox="allow-scripts"` 的 iframe 的 `srcdoc`（宿主 CSP 也须允许快照中图表及筛选交互脚本的 SHA-256 哈希，如果受宿主策略限制，请使用 `reportUrl`）。后者是带 `v` 的预览地址，可用于重新加载同一版。实时追踪时正文随 `progress` 到达，任务已完成后再连接时也能从 `snapshot` 收到正文。前端可以在关闭 SSE 前处理 `html`，然后更新会话和版本列表。同一条连接的后续快照可以继续使用已经收到的 HTML。
-
-新生成的 HTML 可独立打开，可展示柱状图、横向条形图、折线图、面积图、环形图、饼图、散点图、气泡图和热力图。环形图和饼图从完整分类结果计算合计及占比。图表展示查询返回的数据点，较长的分类轴支持拖动缩放。多系列图可点击图例切换类别，图表与明细可放大。Agent 可用 page 编排分区和可折叠明细，普通刷新沿用已发布的页面。指标名称、图表标题和表头使用中文展示名称。指标卡可标注单位和同一查询结果里的辅助数值，明细表可按状态值显示颜色标签。指标卡、图表提示和数值明细使用普通十进制表示并保留小数精度。报表顶部概述在 100 个字符以内，概括本次查询结果并给出相关优化建议，短句用空格分隔。
-
-同一份报表可以使用多组查询结果，分别展示总体指标、分布、趋势和明细。模型决定组件顺序和占栏，HTML 模板负责响应式布局。宽度在 820 像素及以下时，图表和表格各占一行；600 像素及以下时，指标卡按可用宽度换行。前端直接展示 SSE 返回的 HTML 即可。
-
-省略 `cursor` 时，首次连接从最新状态快照开始。使用 `?cursor=0` 可从头回放该任务已保存的事件和对话。断线后由浏览器通过 `Last-Event-ID` 续接。手动重建连接时可带上最后处理的 `?cursor={eventId}`。同一条消息可能出现在提交响应、`snapshot`、`progress` 和历史会话接口中，按消息 `id` 去重即可。升级前已完成的对话可以从历史会话接口读取。
-
-## 报表列表与版本管理
-
-| 方法与路径 | 请求体 | 成功响应 |
-| --- | --- | --- |
-| `GET /api/reports` | 无 | `200`，`rows: [{ reportId, version, updated, categoryId, categoryName }]` |
-| `GET /api/reports/{reportId}/versions` | 无 | `200`，`rows: [{ version, active }]`，按版本号降序 |
-| `PUT /api/reports/{reportId}/active-version` | `{ "version": 1 }` | `200`，`data: null` |
-| `POST /api/reports/{reportId}/revisions` | `{ "baseVersion": 1, "instruction": "按季度展示", "idempotencyKey": "revision-01" }` | `200`，`data` 为任务快照 |
-| `GET /api/reports/{reportId}/refresh-options?v=1` | 无 | `200`，`data` 为该版本的可编辑筛选项和日期设置 |
-| `GET /api/reports/{reportId}/filter-choices` | 查询参数见下文 | `200`，顶层 `rows` 为该筛选项可选的值和显示名称 |
-| `POST /api/reports/{reportId}/refresh` | `{ "baseVersion": 1, "idempotencyKey": "refresh-01" }` | `200`，`data` 为任务快照 |
-
-`GET /api/reports` 按更新时间倒序返回最近 100 条。`updated` 是配置时区下的时间字符串，`version` 是当时的生效版本。报表列表已带类别，可以直接展示类别名或对已加载的记录按类别分组。
-
-版本列表恰有一条 `active: true`。切换前端预览时可以保留独立的预览版本号。用户确认设为生效后调用 `PUT /api/reports/{reportId}/active-version`，成功后重新读取版本和报表列表。请求指定的版本必须属于当前报表，否则返回 `404`。
-
-### 与 Agent 约定这份报表的筛选条件
-
-对一份查询即可回答的问题，Agent 通过 `publish_query_report` 一次提交参数化查询或脚本、日期等筛选项和图表定义。Worker 在沙箱运行脚本，执行默认查询和抽样，按真实结果生成 HTML。多份不同粒度的查询仍可分别试跑并组合发布。两条路径使用同一套任务接口、SSE 和刷新接口。
-
-对话中的报表助手叫“天地通-智能表哥”。宿主可在首次进入时展示其报表制作、筛选和修改能力。用户在任务中询问身份或能力时，助手通过 `waiting_input` 发送介绍，并询问想分析的业务。宿主按普通助手提问展示整段文本，后续回答继续使用同一任务。
-
-首次生成时把用户原话放入 `POST /api/report-tasks` 的 `instruction`。已有报表需要增加、删除筛选维度或改变判断规则时，把新要求放入 `POST /api/reports/{reportId}/revisions` 的 `instruction`，同时传当前 `baseVersion` 和新的 `idempotencyKey`。调用方无需识别关键词、枚举筛选项或替用户选择数据库字段。
-
-创建或修改查询时，Agent 在一次 `trial_report_script` 中提交默认条件和代表样例。后端先查默认值生成首屏，再从提供的样例中优先选择同时覆盖多项筛选的组合。每个控件按空值、已填值或多选数量（零项、一项、多项）抽样，各状态以两个不同取值为覆盖目标，默认值计入。已声明的时间边界按同月、跨月区间分别抽样。同一轮处理中重复提交相同脚本和定义时复用已成功的样例及首屏数据。发布后，用户可提交任意符合本报表定义的值，后端按实际条件执行只读查询。宿主只提交业务字段。
-
-在报表设计阶段，即使统计口径已经清楚，Agent 也可以主动确认交互需求。例如，用户说“做一份船舶靠港日报，默认显示全部记录”，Agent 可以问：“以后查看日报时，希望按哪些条件筛选？例如按渔港或船名，也可以直接看全部。”如果用户答“只要切换渔港，首次打开看全部”，首屏展示全部授权记录，并提供渔港筛选。用户答“不需要筛选”则继续生成报表。示例中的维度随报表主题和授权数据变化。
-
-统计对象或算法有多种合理解释、需要用户选择时，Agent 先提出具体问题。例如，同一艘船多次到港，可以让用户选择按去重船数或到港艘次统计。设计提问与业务澄清共用 `waiting_input`。宿主收到该状态后，在对话区展示 `conversationMessage.text` 或 `clarification`，开启输入框，通过原任务的 `/answer` 提交回答。`running` 时的 `analysis` 是读取需求的进度。用户已说明的条件直接沿用。
-
-多个独立筛选条件按“同时满足”（AND）组合。例如选择“东部水域”和“拖网渔船”后，结果只包含东部水域内的拖网渔船。可以在 HTML 中连续修改多个条件，再点击“应用筛选并刷新”。宿主将同一条 `refresh` 消息里的全部改动一次提交。比如 `filters: {"数据集ID": {"waterArea": "东部水域", "vesselType": "拖网渔船"}}`；实际参数名取自本版报表。修改其中一项时，其余已生效值继续参与查询。新数据集在查询脚本中定义组合关系，历史版本沿用各自的查询定义。
-
-例如，用户说“只看停留比较久的船，以后我想自己改时长”。如果现有对话和业务定义没有明确“停留”，Agent 可以追问“停留时长按一次连续停留算，还是按同一艘船当天累计？超过多久才纳入？”任务进入 `waiting_input` 后，展示实际返回的 `conversationMessage.text` 或快照中的 `clarification`，把用户原话通过 `POST /api/report-tasks/{taskId}/answer` 作为 `answer` 提交，继续跟踪同一个任务。用户回答“按一次连续停留，超过两小时”后，该版本可以把“两小时”保存为可调阈值，并在字段名称中标明单位。用户明确要看全部数据时，同样可以生成没有可调筛选项的报表。
-
-### WebView 宿主如何接入筛选和刷新
-
-新版报表 HTML 自带筛选栏，按该版本约定生成输入框、可搜索的候选列表及时间控件。外部前端提供一个可信的 iframe 和请求代理，所有报表共用一个接入模块。已有筛选条件的交互全程无需 Agent。宿主使用现有身份和代理前缀发送网络请求。
-
-在生效版本的 iframe 每次 `load` 后调用 `connectReportFrame`，并提供下列回调。[可复制的宿主模块](examples/report-host.mjs)
-
-| 回调 | 宿主实现 |
-| --- | --- |
-| `getChoices(reportId, query)` | 对 `GET /api/reports/{reportId}/filter-choices` 发送 `query`（`v`、`datasetId`、`parameter`、`search`），返回响应顶层 `rows` 数组。打开候选或输入关键词时触发。 |
-| `refresh(reportId, body)` | 将 `body` 原样 POST 至 `/api/reports/{reportId}/refresh`。网络重试复用同一个 `body.idempotencyKey`。取 `data.taskId`，通过现有 SSE 或轮询等待终态，在 `completed` 时返回任务结果。HTTP 错误、`failed` 或 `cancelled` 时抛出带中文消息的异常。HTTP `200` 表示已受理。 |
-| `onCompleted(result)` | 保存新 `reportId`、`version`，把版本预览地址加上宿主代理前缀后加载到 iframe，也可以用 SSE 完成事件的 `html` 更新 `srcdoc`。新 HTML 自带新版筛选配置。 |
-| `onReady()`（可选） | 报表已完成握手，筛选栏可用。 |
-
-```js
-import { connectReportFrame } from './report-host.mjs';
-
-const servicePrefix = ''; // 若服务挂载在 /data-insight，填写 '/data-insight'
-let disconnect;
-function showVersion(frame, reportId, version, active = true) {
-  disconnect?.();
-  frame.setAttribute('sandbox', 'allow-scripts');
-  frame.onload = active ? () => {
-    disconnect?.();
-    disconnect = connectReportFrame(frame, {
-      reportId, version,
-      getChoices: loadChoiceRows,
-      refresh: submitRefreshAndWaitForCompletion,
-      onCompleted: result => showVersion(frame, result.reportId, result.version)
-    });
-  } : null;
-  frame.removeAttribute('srcdoc');
-  frame.src = servicePrefix + '/reports/' + encodeURIComponent(reportId) + '?v=' + version;
-}
-// 预览历史版本时传入 active=false。用户将其设为生效后，重新加载并连接。
-// loadChoiceRows 和 submitRefreshAndWaitForCompletion 复用宿主的鉴权 HTTP 与任务跟踪模块。
-// 组件卸载时调用 disconnect?.() 并清理宿主的 SSE 或轮询。
-```
-
-**消息协议 v1** 使用浏览器标准 `MessageChannel`。宿主在当前生效版本的可信报表加载完成后，向该 iframe 的 `contentWindow` 发送 `{type:"tdt.report.connect.v1", reportId, version}` 并转移 `port2`。使用 `sandbox="allow-scripts"` 时子页面为不透明源，握手的 `targetOrigin` 使用 `"*"`。只向手中明确持有的可信报表窗口转移端口。子页面检查直接父窗口、报表 ID 和数字版本号，随后双方仅在专用端口上通信。浏览历史版本或离线打开时可保持只读展示。
-
-| 方向 | 端口消息 | 含义 |
-| --- | --- | --- |
-| 报表 → 宿主 | `{type:"ready"}` | 握手成功，筛选栏已启用。 |
-| 报表 → 宿主 | `{type:"choices", requestId, datasetId, parameter, search}` | 按该版参数查候选；搜索时只更新候选列表。 |
-| 宿主 → 报表 | `{type:"choicesResult", requestId, rows:[{value,label}]}` | 同一 `requestId` 对应一次搜索；报表忽略迟到的旧搜索结果。 |
-| 报表 → 宿主 | `{type:"refresh", requestId, changes}` | 单项筛选选中候选后自动提交；有多项筛选时，点击“应用筛选并刷新”一次提交全部改动，自由输入也可按回车确认。`changes` 可含 `filters`、`timeRange`、`dateFormat`，宿主补 `baseVersion` 和幂等键。 |
-| 宿主 → 报表 | `{type:"error", requestId, message}` | 候选查询或刷新失败时显示消息，刷新失败后恢复控件，旧图表继续展示。成功则由宿主直接加载新版本。 |
-
-同一页面只连接一个端口。切换报表、版本或卸载时关闭旧端口并忽略旧任务回调。基础版本冲突时，宿主重新读取生效版本。早期缺少消息桥的 HTML 可通过普通刷新生成新版。使用原生 WebView 的应用可以在宿主网页中嵌入上述 iframe，接入同一协议。
-
-### 按已有筛选条件刷新 HTML（无需 Agent）
-
-新版本的数据集可在 `refresh-options` 的 `datasets[].fields` 中返回按参数名索引的控件定义，每项包含 `label`、`type`（string/integer/number/boolean/date）、`default`、`multiple` 和 `required`。`parameters` 是当前版本的值。可选单值提交 `null` 表示清空，多选提交同类型数组，`[]` 表示清空；省略参数表示沿用当前值。单个多选项最多一百个值。旧 SQL 版本沿用原参数类型。宿主可直接转发 HTML 发出的 changes。
-
-新报表的主查询和候选查询脚本写入共享目录 `TDT_REPORT_DIR/scripts/<SHA-256>.py`，平台数据库在相应定义中用 `scriptPath` 引用文件。路径由服务端管理。试跑、刷新时，Monty 沙箱生成 SQL 和绑定参数，后端依据当前授权在只读业务 MySQL 上执行。请求跨月时校验所选区间的月表覆盖情况。
-
-报表发布后，调用方按该版本返回的字段修改约定值。例如将停留时长从 2 小时改为 4 小时，Worker 读取脚本、传入新值并重新查询，成功后发布新版 HTML。旧 SQL 数据集沿用其保存的参数化查询。若用户提出“改为每天累计”，通过修订接口交给 Agent 处理新的统计口径。
-
-**筛选元数据。** 新版报表 HTML 已内嵌该版本的公开筛选配置，消息桥接入流程可直接加载快照。其他 API 客户端若需单独读取配置，可请求 `GET /api/reports/{reportId}/refresh-options?v=3`。省略 `v` 时读取生效版本。
-
-经过控件修订的版本会返回 `data.controls` 和 `data.onlyControls`。每项的 `parameter` 是参数名，`widget` 为 `input`（按字段类型输入）、`select`（仅下拉）、`searchSelect`（一个下拉入口，展开后可在下拉框内搜索候选）或 `hidden`。`datasetId` 指明读取字段定义和候选项的数据集，`targets` 是提交同一筛选值的全部数据集 ID。`onlyControls=true` 时只渲染列出的可见控件；为 false 时其余参数沿用自动布局。旧版没有这两个字段，继续按 datasets 渲染。以下是一份按时间和港区筛选的报表示例。
+已有报表请求 `GET /api/reports/{reportId}/data`，按生效编辑版本的默认筛选条件实时读取业务库。正式大屏用卡片的 `publishedVersion` 指定 `?v={publishedVersion}`。用户切换筛选时，向同一路径 POST 条件，直接用响应的 `data` 更新模板。以下示例包含一张指标卡。
 
 ```json
 {
   "code": 200,
   "message": "查询成功",
   "data": {
-    "version": 3,
-    "timeRange": "fixed",
-    "dateFormat": "original",
-    "datasets": [{
-      "datasetId": "f18d5fe76e614873bd7e97787aec190a",
-      "timeRange": "fixed",
-      "labels": { "start_time": "开始时间", "end_time": "结束时间", "port": "港区" },
-      "choiceParameters": ["port"],
-      "parameters": {
-        "start_time": "2026-11-01 00:00:00",
-        "end_time": "2026-11-08 00:00:00",
-        "port": "东港"
-      },
-      "fields": {
-        "start_time": { "label": "开始时间", "type": "date", "default": "2026-11-01 00:00:00", "multiple": false, "required": true },
-        "end_time": { "label": "结束时间", "type": "date", "default": "2026-11-08 00:00:00", "multiple": false, "required": true },
-        "port": { "label": "港区", "type": "string", "default": null, "multiple": false, "required": false }
-      },
-      "timeBounds": ["start_time", "end_time"]
-    }]
+    "schemaVersion": 1,
+    "reportId": "r1",
+    "version": 2,
+    "generatedAt": "2026-11-21 12:00:00",
+    "summary": "本报表展示报警总量、报警类型分布和每日变化趋势，可按区域和时间范围筛选。",
+    "columnLabels": {"alarm_count": "报警条数"},
+    "filters": {"datasets": [], "timeRange": "fixed", "dateFormat": "original"},
+    "datasets": {
+      "alarmCounts": {
+        "columns": {"alarm_count": "integer"},
+        "rows": [{"alarm_count": 7}],
+        "returnedRows": 1,
+        "truncated": false
+      }
+    },
+    "blocks": [
+      {"kind":"metric","title":"报警记录总条数","datasetId":"alarmCounts","y":"alarm_count","width":3,"unit":"条","value":"7","note":null,"statusColors":{}}
+    ]
   }
 }
 ```
 
-`parameters` 是打开这一版时应回显的值。示例中的港区初始值为 `null`（全部），第 3 版的当前值为“东港”。`labels` 给出业务名称，历史版本缺少名称时可显示参数名。提交时使用原参数名和这一版的 `datasetId`。一个控件影响多组查询时，内嵌筛选栏会给所有关联数据集填入各自的值，宿主可直接转发。`datasets: []` 表示没有可调筛选项，可以直接普通刷新。
+**页面装配。** `schemaVersion` 是页面协议版本，`version` 是该页面快照的版本号。按 `blocks` 的数组顺序排版，`width` 是 12 栏布局中的建议占用栏数。每个组件通过 `page.datasets[block.datasetId]` 读取列定义和行数据，多个组件可以引用同一数据集。字段绑定使用原始列名，显示名称取 `page.columnLabels`，标题和摘要以文本展示。
 
-`timeBounds` 按顺序给出包含的起点和不包含的终点。脚本版本由 Agent 显式声明这两个日期筛选。旧 SQL 版本从查询中识别同一字段的 `>= 起点` 和 `< 终点` 以及已有日期参数值。空数组表示该查询没有可识别的唯一时间范围。至少一组查询具有时间范围时可以选择近七天，滚动范围作用于有该范围的查询，其他查询沿用各自条件。
-
-**按需加载候选项。** 报表内的筛选栏按每个数据集的 `choiceParameters` 决定哪些字段提供候选搜索，自动布局在下拉框展开后提供搜索。关键词只用于加载候选，选择的值才会随刷新提交。宿主收到 `choices` 后调用下方接口。这里的 `port` 仅是示例；各份报表独立约定字段名、显示名称和候选数据来源。其余字段使用当前参数对应的类型输入。兼容旧服务时，缺少 `choiceParameters` 可视为空数组。
-
-请求 `GET /api/reports/{reportId}/filter-choices?v=3&datasetId=f18d5fe76e614873bd7e97787aec190a&parameter=port&search=西`。使用标准 URL 查询参数编码。候选接口仅供 `choiceParameters` 中的业务字段使用。候选值和显示名称均来自授权业务表或字典表的实际字段，支持关联查询。查询无匹配时返回 `rows: []`。自由输入和日期可直接提交。
-
-| 查询参数 | 含义 |
+| `block.kind` | 前端模板读取的内容 |
 | --- | --- |
-| `v` | 必填，使用刚读取的报表版本号。 |
-| `datasetId` | 必填，取该版 `datasets[].datasetId`。 |
-| `parameter` | 必填，取同一组 `choiceParameters` 中的原参数名。 |
-| `search` | 可选，最多 100 字符。省略或为空时列出前 50 项；有值时在显示名称和值中匹配，按名称、值排序，最多返回 50 项。 |
+| `metric` | `value` 是已格式化的指标字符串或 `null`，`unit` 为可选单位；`note`、`noteUnit` 可作辅助说明。数值零应正常展示 |
+| `table` | 行取绑定数据集的 `rows`；有 `block.columns` 时按指定列及其顺序展示，否则使用数据集的 `columns`。可选的 `statusField/statusColors` 用于状态标识 |
+| `bar / horizontalBar / line / area / pie / donut / scatter / bubble / heatmap` | 图表数据非空时可直接使用服务端生成的 ECharts `option`；自有图表模板也可读取 `x/y`、按类型使用 `z/seriesField`，从绑定数据集取值。数据集为空时可以显示空态 |
+
+`datasets` 是**数据集 ID 到查询结果的映射**，`returnedRows` 表示返回行数，`truncated` 表示结果已截断。`filters.datasets` 则是**可筛选数据集的参数定义数组**，用其中的 `datasetId` 与查询结果关联；为空时可隐藏筛选栏。`summary` 稳定说明报表主要展示的数据、维度、时间范围和筛选能力，不随实时数据值或筛选结果改写。`analysis` 为可选的内部展示设计记录，包含 `version/goal/queries/displayReason`。
+
+## 独立前端使用 amis 渲染图表
+
+推荐由独立前端使用百度 amis 的 `chart` 组件渲染 `blocks[].option`。服务端返回的 `option` 已经是完整的 ECharts 配置，前端不需要再安装一份 ECharts，也不需要调用 `echarts.init()` 或 `setOption()`；amis 的 `chart` 组件会使用其内部 ECharts 完成 Canvas 绘制。
+
+本仓库当前使用 amis 6.13.0。独立前端应整体复制或按自己的构建方式安装同一版本，不能只复制 `sdk.js`。使用仓库内置静态文件时，至少保持以下目录结构，使 SDK 可以继续加载 `charts.js` 等分包：
+
+```text
+vendor/amis-6.13.0/
+  sdk.css
+  sdk.js
+  charts.js
+  rest.js
+  iconfont.css
+```
+
+页面先加载 amis 资源，再挂载报表：
+
+```html
+<link rel="stylesheet" href="/vendor/amis-6.13.0/sdk.css">
+<script src="/vendor/amis-6.13.0/sdk.js"></script>
+<div id="report-view"></div>
+```
+
+接口返回的 `data` 是本项目的报表页面协议，不是可以原样传入 `amis.embed()` 的 amis Schema。前端需要按 `blocks[].kind` 做一次组件映射。图表块的最小映射如下：
+
+```javascript
+function chartSchema(block) {
+  return {
+    type: "panel",
+    title: block.title,
+    className: `span-${block.width}`,
+    body: [
+      {
+        type: "chart",
+        height: 300,
+        config: block.option
+      }
+    ]
+  };
+}
+
+const page = response.data;
+const schema = {
+  type: "page",
+  body: page.blocks.map(block => {
+    if (["bar", "horizontalBar", "line", "area", "pie", "donut", "scatter", "bubble", "heatmap"].includes(block.kind)) {
+      return chartSchema(block);
+    }
+    // metric 和 table 按“页面 JSON 契约”读取绑定数据集后转换为 amis 组件。
+  }).filter(Boolean)
+};
+
+const amis = amisRequire("amis/embed");
+amis.embed("#report-view", schema);
+```
+
+也可以直接复用本仓库 `web/report-renderer.js` 中的 `buildReportView()` 和 `mountReport()`。该实现已经处理指标卡、表格、图表、空数据、筛选控件、12 栏宽度、日期格式和大屏样式。独立前端需要为它提供两个适配函数：
+
+```javascript
+const instance = mountReport(document.querySelector("#report-view"), response.data, {
+  choices: async (datasetId, parameter, search) => {
+    const query = new URLSearchParams({
+      v: response.data.version,
+      datasetId,
+      parameter,
+      search
+    });
+    const result = await request(`/api/reports/${response.data.reportId}/filter-choices?${query}`);
+    return result.rows;
+  },
+  refresh: async changes => {
+    const result = await request(`/api/reports/${response.data.reportId}/data`, {
+      method: "POST",
+      body: JSON.stringify({baseVersion: response.data.version, ...changes})
+    });
+    instance.updateReport(result.data);
+  }
+});
+```
+
+独立前端的接入顺序为：
+
+1. 通过同源网关请求 `GET /api/reports/{reportId}/data?v={version}`。
+2. 读取统一响应体中的 `data`。
+3. 将 `metric`、`table` 和各类图表块映射为 amis 组件；图表直接把 `block.option` 交给 amis `chart`。
+4. 将生成的 amis Schema 挂载到页面。
+5. 筛选后调用 `POST /api/reports/{reportId}/data`，用返回的新 `data` 整体更新报表。
+
+如果独立前端不使用 amis，才需要自行引入 ECharts，并把 `block.option` 传给自己的 ECharts 实例。需要中国地图、世界地图等额外地图数据时，从 amis 内部取得 ECharts 后注册地图，避免加载第二份 ECharts：
+
+```javascript
+window.echarts = amisRequire("echarts");
+```
+
+## 先选调用方式
+
+| 用户操作 | 调用入口 | 返回结果与版本影响 |
+| --- | --- | --- |
+| 打开或重新加载报表 | `GET /api/reports/{reportId}/data?v={version}` | 用该版本默认条件查询最新数据，省略 `v` 使用当前生效编辑版本 |
+| 切换地区、时间或重新查询 | `POST /api/reports/{reportId}/data` | 用本次条件查询最新数据，直接返回同一版本的展示 JSON |
+| 创建报表 | `POST /api/report-tasks` | 返回生成任务。完成后取得报表 ID 和可预览版本号 |
+| 增删图表、改变指标口径、增加筛选项 | `POST /api/reports/{reportId}/revisions` | 返回同一报表会话的修订任务。成功后保存新编辑版本 |
+| 用户确认看板名称并发布 | `PUT /api/reports/{reportId}/publication` | 同步保存名称、简介和用户选定的版本 |
+| 删除报表 | `DELETE /api/reports/{reportId}` | 删除报表及其全部版本、任务、对话和不再被引用的脚本 |
+
+生成或修订完成后，从任务 `result` 取 `reportId` 和 `version`，请求 `/data?v={version}`。即使页面没有筛选控件，后端也会执行该版本保存的 SQL。业务库发生变化后，再次请求即可取得新值。
+
+旧版 `/preview`、`/refresh`、`/refresh-options` 已移除。接入方统一使用 `/data` 获取展示数据和筛选项，直接消费响应的 `data`。
+
+制作过程中的任务状态、并行查询和追问走同一条 SSE 连接，订阅方式见 [Agent 事件与断线恢复](#v2-事件与断线恢复)。
+
+## 身份、响应与标识
+
+前端可独立构建和部署。浏览器通过前端域名下的 API 网关访问报表服务，可信反向代理根据已登录用户设置 `user_id`。普通 HTTP 与 SSE 使用相同的代理前缀和身份，写请求采用 `Content-Type: application/json`。`GET /api/identity` 返回以下对象。
+
+```json
+{"code":200,"message":"操作成功","data":{"userId":"alice","canDownload":true}}
+```
+
+普通业务接口使用 `data`，空结果为 `data: null`。列表直接使用顶层 `rows`，例如 `{"code":200,"message":"查询成功","rows":[]}`。当前报表、版本、类别和候选列表均不返回分页总数。成功和失败都返回中文 `message`，数字 `code` 与 HTTP 状态一致。SSE 每帧的 `data:` 也包含这一层响应体。
+
+| 标识 | 用途 |
+| --- | --- |
+| `categoryId` | 报表归属类别，创建任务必填，从类别接口获取 |
+| `taskId` | 一次生成或修订。订阅进度、回答和取消使用它 |
+| `sessionId` | 服务端分配，同一报表跨修订沿用 |
+| `reportId`、`version` | 定位一份已保存的报表快照。读取用查询参数 `v`，修订用 `baseVersion` |
+| `datasetId` | 当前版本内用于绑定组件、筛选条件和候选项。切换版本后从新快照重新取值 |
+
+## 创建任务与继续修改
+
+先调用 `GET /api/report-categories`，取 `rows[].categoryId`。若列表为空，调用 `POST /api/report-categories` 创建类别。下列示例中的 ID 需替换为当前账号实际返回的值。
+
+**创建** · `POST /api/report-tasks`
 
 ```json
 {
-  "code": 200,
-  "message": "查询成功",
-  "rows": [
-    { "value": "西港", "label": "西港渔港" }
+  "categoryId": "a8f3d9c74c204223b29e354ed66c28a1",
+  "instruction": "统计最近三天的报警记录总条数，允许自选起止时间。",
+  "idempotencyKey": "alarm-create-20261121-01"
+}
+```
+
+成功响应中的 `data` 是任务快照。以下为字段节选，受理后状态可能很快从排队变为运行。
+
+```json
+{"code":200,"message":"请求已受理","data":{"taskId":"t1","sessionId":"s1","status":"queued"}}
+```
+
+**同一会话修订** · `POST /api/reports/{reportId}/revisions`
+
+```json
+{
+  "baseVersion": 2,
+  "instruction": "保留总数卡，再加一张按报警类型比较条数的柱状图，沿用时间筛选。",
+  "idempotencyKey": "alarm-revise-20261121-01"
+}
+```
+
+`instruction` 为 1–4000 字符。创建和修订需要 8–80 字符的 `idempotencyKey`。同一次操作遇到网络超时，重试时复用原键和原请求体，以找回同一任务。新的操作用新键。同一键对应不同内容返回 `409`。
+
+| 操作 | 方法与路径 | 请求或响应 |
+| --- | --- | --- |
+| 查询进行中的报表任务 | `GET /api/report-tasks` | 按当前账号和数据权限返回顶层 `rows`，按创建时间降序排列。包含 `queued/running/waiting_input` 任务的 `taskId/kind/status/createdAt/createdAtEpoch/instruction/reportId/baseVersion/categoryId`。生成任务的 `reportId/baseVersion` 为 `null`，点击后可用 `taskId` 读取任务快照并订阅。 |
+| 读取任务 | `GET /api/report-tasks/{taskId}?eventVersion=2` | `data` 为任务、活动、消息和结果引用的快照 |
+| 订阅任务 | `GET /api/report-tasks/{taskId}/events?eventVersion=2` | `text/event-stream` |
+| 回答追问 | `POST /api/report-tasks/{taskId}/answer` | `{"answer":"按报警发生时间统计"}`，1–2000 字符；继续追踪原任务 |
+| 取消任务 | `POST /api/report-tasks/{taskId}/cancel` | 可发送 `{}`；运行中的任务先确认取消请求，再由 Worker 确认终态 |
+| 恢复报表会话 | `GET /api/reports/{reportId}/conversation?v={version}` | `data: {sessionId, version, messages}`，消息含 `id/role/text`。生效版本可含尚未发布的修订消息，历史版本返回其保存的会话 |
+
+### v2 事件与断线恢复
+
+新接入显式传 `eventVersion=2`。创建、修订、回答和取消的 POST 返回默认任务快照；前端使用其中的 `taskId` 获取 v2 快照或直接订阅 v2 流。**省略游标**会先收到最新快照。若已读取 v2 快照，以其 `eventId` 作为 `cursor` 订阅增量。
+
+订阅地址为 `GET /api/report-tasks/{taskId}/events?eventVersion=2`。浏览器按外层事件名 `snapshot`、`progress`、`heartbeat`、`unavailable` 注册监听。业务事件名位于 `progress` 的 JSON 内。推送粒度为一条已保存的业务消息或一次实际状态变化；追问和答复通过 `item.text` 整条送达，模型内部推理和逐 token 文本不在公开协议中。后端会公开正在执行的阶段、计划、Agent、工具名称和查询活动，但不会发送工具参数、SQL、工具返回值、模型提示词或内部推理内容。
+
+| SSE 外层事件 | 前端处理 |
+| --- | --- |
+| `snapshot` | 从响应体的 `data` 读取 `status`、`activities`、`messages`、`history` 和 `eventId`。活动和消息覆盖整次任务，任务时间线最多 20 条 |
+| `progress` | 按内部 `data.type` 分发，下表列出三种业务事件 |
+| `heartbeat` | 表示连接在线，并携带当前 `status/phase`。连接建立后可能立即收到一帧，之后运行中的任务约每 10 秒发送一次；可用 `serverTimeEpoch` 计算时钟差。模型提供真实 usage 时还会携带 `modelMetrics` |
+| `unavailable` | 展示外层中文 `message`。`data.retryable=true` 时可重连，访问失效时停止订阅 |
+
+| `progress` 的 `data.type` | 业务字段与界面动作 |
+| --- | --- |
+| `task.updated` | 更新顶部 `status/phase/message/detail`。排队原因见 `queueReason`，取消中见 `cancelRequested`。完成时读取 `result.reportId`、`result.version` |
+| `activity.updated` | 按 `activity.activityId` 原位更新卡片，同一活动会从排队或运行更新到终态；同一批或父子活动按 `parentActivityId` 归组。显示 `kind/title/status/detail/startedAt/finishedAt`，查询成功时可带 `returnedRows/truncated` |
+| `message.upserted` | 按 `item.id` 合并消息，显示 `role/text`。`kind` 可为 `instruction`、`clarification`、`answer`、`report` |
+
+`activity.kind` 表示后端当前公开的工作类型：
+
+| `activity.kind` | 字段与前端展示 |
+| --- | --- |
+| `plan` | 一项报表计划。显示 `title/detail/status`；`capability` 表示数据准备、展示探索、筛选验证、最终审阅或发布，`agent` 表示负责人 |
+| `agent` | 一次实际子 Agent 执行。显示 `title/detail/status`；`agent` 可为 `planner/schema/display/validation/review` |
+| `tool` | 一次受控工具调用。显示 `title/detail/status` 和 `tool`。服务端只发送工具函数名称，不发送调用参数、SQL或返回值 |
+| `query` | 一项查询验证。显示标题、状态和尝试次数；成功时显示 `returnedRows/truncated`，失败后可以使用同一活动 ID 增加 `attempt` 重试 |
+
+前端可以把 `task.updated` 作为顶部阶段，把 `plan` 作为任务清单，把 `agent/tool/query` 作为实时执行明细。收到相同 `activityId` 时替换原卡片，不要追加重复卡片。规划内容采用服务端固定的安全标题与说明，不包含模型生成的 SQL 或工具参数。
+
+工具活动示例：
+
+```text
+event: progress
+data: {"code":200,"message":"状态更新","data":{"schemaVersion":2,"type":"activity.updated","sessionId":"s1","taskId":"t1","eventId":1841,"occurredAt":"2026-11-22T22:00:00+08:00","activity":{"activityId":"tool1","kind":"tool","title":"调用工具：explore_sql_batch","tool":"explore_sql_batch","status":"running","attempt":1,"detail":"工具正在处理当前步骤。","startedAt":1795356000.1}}}
+```
+
+这里不会出现 `args`、`kwargs`、`sql`、`parameters` 或工具结果字段。前端不应尝试从事件恢复这些内容。
+
+一条已完成查询的线级示例。浏览器用 `addEventListener("progress", …)` 接收，`JSON.parse(event.data).data` 即为业务事件。
+
+```text
+id: 1842
+event: progress
+data: {"code":200,"message":"状态更新","data":{"schemaVersion":2,"type":"activity.updated","sessionId":"s1","taskId":"t1","eventId":1842,"occurredAt":"2026-11-21T15:04:10+08:00","activity":{"activityId":"a2","parentActivityId":"b1","kind":"query","title":"按报警类型统计条数","status":"succeeded","attempt":1,"returnedRows":5,"truncated":false}}}
+```
+
+heartbeat 示例：
+
+```text
+event: heartbeat
+data: {"code":200,"message":"连接正常","data":{"taskId":"t1","sessionId":"s1","status":"running","phase":"model_stream","serverTime":"2026-11-22 22:00:10","serverTimeEpoch":1795356010.0,"modelMetrics":{"call":2,"state":"streaming","inputTokens":1800,"outputTokens":320,"tokensPerSecond":42.7,"elapsedSeconds":7.5,"firstChunkMs":680,"updatedAt":1795356010.0}}}
+```
+
+`modelMetrics` 字段含义：
+
+| 字段 | 含义 |
+| --- | --- |
+| `call` | 当前任务中的本轮模型调用序号 |
+| `state` | `waiting`、`streaming`、`completed` 或 `failed` |
+| `inputTokens/outputTokens` | 模型服务返回的真实 usage；服务未返回时省略 |
+| `tokensPerSecond` | `outputTokens` 除以实际流式生成耗时后的平均速度；服务未返回 usage 时省略，不能用它判断业务处理进度 |
+| `elapsedSeconds` | 用于计算本轮平均生成速度的秒数 |
+| `firstChunkMs` | 发起模型请求到收到首个响应片段的毫秒数 |
+| `updatedAt` | 指标在后端更新时的 Unix 秒 |
+
+部分兼容模型服务只在响应流结束时返回 usage，这种情况下流式生成期间 heartbeat 只有 `call/state/firstChunkMs`，本轮结束后才出现 token 数和 `tokensPerSecond`。前端应把 token 速度作为可选运行指标，字段缺失时继续显示 `phase` 和活动状态。
+
+- 任务状态有 `queued`、`running`、`waiting_input`、`completed`、`failed` 和 `cancelled`。`waiting_input` 时显示 `clarification` 或追问消息；如果暂停了订阅，回答后用原任务 ID 重新读取快照。排队时直接展示后端中文说明。`phase` 用于说明当前进展，各次任务可经过不同阶段。
+- 活动状态有 `queued/running/succeeded/failed/cancelled`。活动失败后任务仍可以继续，例如某次查询或子 Agent失败后由主 Agent调整方案。任务 `completed` 后读取 `GET /api/reports/{result.reportId}/data?v={result.version}`。修订失败或取消时仍可按原版本取数。
+- 游标按任务保存。编号是事件表序号，允许跳号。原生 EventSource 重连使用 `Last-Event-ID`，其优先级高于 `cursor`；手动重连可带 `&cursor={eventId}`，从头回放用 `&cursor=0`。断线期间可轮询 v2 任务接口。忽略旧快照、重复增量和其他任务的帧；完成增量与最后快照可能共用游标，同一版本只打开一次。终态后调用 `EventSource.close()`。
+- `occurredAt` 为带时区的 ISO 8601 字符串。活动 `startedAt/finishedAt` 为 Unix 秒。任务 `createdAt/phaseStartedAt/serverTime` 使用业务时区展示，并附同名加 `Epoch` 的秒值。默认业务时区为 `Asia/Shanghai`。
+- **v1 兼容**：任务和事件 GET 省略 `eventVersion` 时使用 v1。v1 从 `conversationMessage` 取消息，每条 SSE 连接的首个完成帧可以携带 `report` 和 `reportUrl`。v2 使用版本引用获取展示 JSON。旧任务可回放已有阶段和消息。
+
+#### 两条实际任务的交互顺序
+
+| 场景 | 发布到前端的关键变化 | 前端动作 |
+| --- | --- | --- |
+| 两个维度并行查询并生成页面 | 两个不同的 `activityId` 各经历 `queued → running → succeeded`，共产生 6 次活动更新。随后收到 `kind=report` 的助手消息和 `status=completed` 的任务更新 | 用同一个 `parentActivityId` 分组，每张卡按自己的 ID 更新。完成时用 `result` 读取该版本的页面 JSON |
+| 追问、回答后取消 | 先收到 `message.upserted`（`item.kind=clarification`）和 `waiting_input`；回答后收到 `item.kind=answer`，原任务重新排队。取消后先收到 `phase=cancelling`，最终收到 `status=cancelled` | 追问按消息 ID 展示一次，输入框由任务状态控制。用户的回答和取消分别 POST 到原任务的 `/answer`、`/cancel`。收到取消终态后关闭连接，保留当前报表 |
+
+## 按已有筛选条件刷新
+
+从 `/data` 响应的 `data.filters` 读取筛选配置。`datasets[]` 中的每个对象对应一组可调参数，空数组表示没有可调项。以下是一组时间参数的示例。
+
+```json
+{
+  "datasetId": "alarmCounts",
+  "parameters": {"start_dt":"2026-11-18 12:00:00","end_dt":"2026-11-21 12:00:00"},
+  "labels": {"start_dt":"开始时间","end_dt":"结束时间"},
+  "timeBounds": ["start_dt","end_dt"],
+  "timeRange": {"kind":"rolling","unit":"day","count":3},
+  "choiceParameters": []
+}
+```
+
+- `parameters` 是该版本的当前值。`fields` 存在时给出 `label/type/default/multiple/required`。按 `string/integer/number/boolean/date` 提交原 JSON 类型，可选单值用 `null` 清空，多选用数组，最多 100 项，清空用 `[]`。
+- `controls` 存在时，从 `datasetId` 取字段定义，按 `targets` 关联数据集。`widget` 为 `input/select/searchSelect/hidden`。`onlyControls=true` 时只显示列出的可见控件。没有布局配置的版本可按各组参数生成控件。
+- `timeControl` 存在时，前端渲染一个日期或日期时间范围组件。`widget` 为 `dateRange` 或 `datetimeRange`，`bindings` 给出每个目标数据集的开始、结束参数和值。`presets` 默认返回“昨天、最近3天、最近7天”；用户明确要求时，报表可从“上周、这个月、上个月、上个季度”中追加。前端选择快捷项后计算具体起止值，并按 `submitMode=fixed` 将这些值写入各绑定数据集的 `filters`；快捷项不会调用 Agent或创建新版本。
+- 只有 `choiceParameters` 中的字段可请求 `GET /api/reports/{reportId}/filter-choices?v={version}&datasetId={datasetId}&parameter={name}&search={keyword}`。前三个查询参数必填，`search` 可省略，最长 100 字符。对参数进行 URL 编码。展示 `rows[].label`，提交 `rows[].value`。普通下拉可返回完整候选；带关键词或搜索型下拉最多返回 50 项。
+
+时间范围控件示例：
+
+```json
+{
+  "widget": "datetimeRange",
+  "label": "时间范围",
+  "valueFormat": "YYYY-MM-DD HH:mm:ss",
+  "timeZone": "Asia/Shanghai",
+  "endExclusive": true,
+  "submitMode": "fixed",
+  "selectedPreset": "last3Days",
+  "value": {"start":"2026-11-18 12:00:00","end":"2026-11-21 12:00:00"},
+  "bindings": [
+    {
+      "datasetId": "alarmCounts",
+      "startParameter": "start_dt",
+      "endParameter": "end_dt",
+      "startLabel": "开始时间",
+      "endLabel": "结束时间",
+      "startValue": "2026-11-18 12:00:00",
+      "endValue": "2026-11-21 12:00:00"
+    }
+  ],
+  "presets": [
+    {"key":"yesterday","label":"昨天","rule":{"kind":"calendar","unit":"day","count":1,"offset":-1}},
+    {"key":"last3Days","label":"最近3天","rule":{"kind":"rolling","unit":"day","count":3}},
+    {"key":"last7Days","label":"最近7天","rule":{"kind":"rolling","unit":"day","count":7}}
   ]
 }
 ```
 
-打开选择框或搜索时，后端在当前用户的授权范围内，重跑该版本保存的候选查询。这个接口无需 Agent，也不会创建任务或报表版本。列表展示 `label`，提交 `value`，保留与原参数一致的 JSON 类型。无匹配返回 `rows: []`，即使返回不足 50 项也不提供 `total`。版本、数据集或候选来源不存在时返回 `404`。同一个业务条件用于多个数据集时，刷新体中分别填写对应的绑定值。
-
-**提交刷新。** 请求 `POST /api/reports/{reportId}/refresh`。例如，一次将时间切到近七天、港区切到西港，并将报表日期显示为 `2026/11/18`。
+`selectedPreset` 是首次加载时默认选中的快捷项。用户切换快捷项后，当前选中状态由前端本地保存；每次自动刷新按该快捷规则和当前时刻重新计算起止值，不能复用上一次请求的旧时间。`value` 是各绑定数据集当前起止值相同时的组件初始值，不一致时为 `null`。`timeZone` 是快捷范围计算使用的 IANA 业务时区。模板渲染 `timeControl` 后不要再重复渲染其 `bindings` 中的单个开始、结束字段。`rule` 只用于前端计算起止时间。例如“最近7天”由前端计算为当前时刻向前 168 小时；“上周”按 `timeZone` 计算上一完整自然周。提交时只使用计算后的明确时间值：
 
 ```json
 {
-  "baseVersion": 3,
-  "idempotencyKey": "refresh-port-west-001",
-  "timeRange": "last7Days",
-  "dateFormat": "YYYY/MM/DD",
-  "filters": {
-    "f18d5fe76e614873bd7e97787aec190a": { "port": "西港" }
-  }
-}
-```
-
-| 字段 | 对接规则 |
-| --- | --- |
-| `baseVersion` | 必填，使用当前生效版本号。 |
-| `idempotencyKey` | 必填，8 至 80 个字符。同一次请求因网络中断重试时复用原键和请求体；用户再次发起刷新或修改请求内容时使用新键。 |
-| `timeRange` | 可选。省略时按该版本保存的规则重新计算。传规则对象可切换相对时间口径，见下文。`last7Days` 兼容已有客户端，相当于过去 168 小时。`fixed` 固定到具体日期，可同时提交新边界。 |
-| `dateFormat` | 可选。取 `original`、`YYYY-MM-DD`、`YYYY/MM/DD`、`YYYY年MM月DD日`。报表有日期或日期时间类型的结果列时，内嵌筛选栏显示格式选择器。日期时间保留时分秒，SQL 已格式化成文本的列及报表页脚沿用原格式。 |
-| `filters` | 可选。按数据集提交有变化的参数，保持原 JSON 值类型。固定日期使用 `YYYY-MM-DD` 或 `YYYY-MM-DD HH:mm:ss`，格式与报表展示设置相互独立。滚动模式由服务端填写时间边界，只提交其他筛选值。 |
-
-**相对时间规则。** 初始化对话可以约定持续时长或自然日历周期。Agent 把规则随查询保存，首次查询与以后每次刷新都由服务端按该任务的受理时刻计算起止值，左闭右开。同一次幂等重试沿用原任务时间，新发起的刷新使用新的时间。其他筛选项可以与时间规则同时生效。
-
-| 用户约定举例 | `timeRange` 对象 | 计算口径 |
-| --- | --- | --- |
-| 过去 36 小时 | `{"kind":"rolling","unit":"hour","count":36}` | 截至本次受理时刻向前 36 小时 |
-| 近七天 | `{"kind":"rolling","unit":"day","count":7}` | 截至本次受理时刻向前 168 小时 |
-| 含今天的最近七个自然日 | `{"kind":"calendar","unit":"day","count":7}` | 从六天前零点到明天零点 |
-| 上一个完整自然月 | `{"kind":"calendar","unit":"month","count":1,"offset":-1}` | 从上月一日零点到本月一日零点，自动处理跨年和闰月天数 |
-
-`rolling.unit` 支持 `minute/hour/day/week`，`count` 为 1 至 10000 的整数。`calendar.unit` 支持 `day/week/month/quarter/year`，周一为周首，季度按公历划分。`count` 为 1 至 1000 的整数；`offset` 选择最后纳入的周期，0 为当前周期（默认），-1 为上一周期，最小 -1000。两类对象都可以传 IANA 时区名 `timeZone`，默认使用服务端业务时区。
-
-`refresh-options` 的 `datasets[].timeRange` 给出每组查询的有效规则。`parameters` 中的具体日期是这个版本实际执行过的边界。同一报表的查询使用不同规则时，顶层 `timeRange` 为只读标记 `mixed`。常规刷新省略该字段即可保留各自的口径；显式提交新规则会应用到所有带可调起止边界的查询。历史报表仅保存绝对起止值时继续按固定区间刷新，选择规则并成功刷新后生效。
-
-例如，要把**整个 11 月 1 日至 7 日**切为固定区间，提交以下请求。结束值取 8 日零点，才能包含 7 日全天。示例中的数据集 ID 必须替换为本次读取的 ID。
-
-```json
-{
-  "baseVersion": 3,
-  "idempotencyKey": "refresh-fixed-week-001",
+  "baseVersion": 2,
   "timeRange": "fixed",
   "filters": {
-    "f18d5fe76e614873bd7e97787aec190a": {
-      "start_time": "2026-11-01 00:00:00",
-      "end_time": "2026-11-08 00:00:00"
+    "alarmCounts": {
+      "start_dt": "2026-11-16 12:00:00",
+      "end_dt": "2026-11-23 12:00:00"
     }
   }
 }
 ```
 
-只改显示格式时，仅在必填字段之外传 `dateFormat`。普通刷新只传两个必填字段，沿用生效版本的筛选值、时间模式和日期格式。已有报表默认采用保存的具体参数和 `original` 格式。
+`POST /api/reports/{reportId}/data` 接受 `baseVersion`、`filters`、`timeRange` 和 `dateFormat`。传首次 GET 返回的 `data.version` 可以固定页面使用的定义，也可以指定历史版本。省略 `baseVersion` 使用请求时的生效编辑版本。`{}` 按该版本默认条件重新查询。成功响应的 `data` 包含本次的 `blocks`、`datasets`、`filters` 和 `summary`。
 
-**等待新 HTML 发布。** 提交成功返回 HTTP `200`、中文消息“请求已受理”和任务快照。取 `data.taskId`，复用 `GET /api/report-tasks/{taskId}/events` 或任务状态轮询。任务变为 `completed` 后，使用返回的 `reportId` 和新 `version` 加载 `/reports/{reportId}?v={version}`，也可以直接展示 SSE 完成事件的 `data.html`。新版 HTML 内的数据集 ID 会随重新查询更新，单独使用元数据接口的客户端应读取新版 `refresh-options`。
+```json
+{"baseVersion":2,"timeRange":{"kind":"rolling","unit":"day","count":3}}
+```
 
-| 遇到的情况 | 处理方式 |
-| --- | --- |
-| HTTP `400` | 检查 `message`。未知参数、值类型错误、起止顺序错误、同时指定近七天与具体边界，或旧 SQL 版本的所选范围跨出已保存的月分表都会被拒绝。请求体字段校验详情见 `data.fields`。 |
-| HTTP `404` | 核对指定的报表版本。 |
-| HTTP `500` 且提示报表不可访问 | 核对报表 ID 和当前用户的报表访问范围。 |
-| HTTP `409` | 基础版本过期时重新读取生效版本和可编辑条件，再提交。相同幂等键对应不同请求内容也会冲突。 |
-| 受理后脚本读取或执行失败、实际查询缺少所需月表、结果列或类型变化、发布冲突 | 从原任务快照或 SSE 读取 `status`、`phase` 和中文 `message`。失败或取消时继续展示先前版本，等 `completed` 再切换。 |
+每次 POST 都从指定版本的默认条件出发。宿主应累计本次页面已应用的筛选，例如先选地区、再改时间时，第二次请求也要带上已选地区。切换到相对范围时，从 `filters` 中移除手工起止值，保留其他筛选。`dateFormat` 只控制显示，可取 `original`、`YYYY-MM-DD`、`YYYY/MM/DD` 或 `YYYY年MM月DD日`。
 
-生成、修订和刷新成功时保存新快照，并自动将其设为生效版本。修订和刷新提交的 `baseVersion` 必须等于当前生效版本，否则返回 `409`。若要从历史版本继续修改，先设为生效，再带该版本号提交。即使将 v1 设为生效后再修订，已有 v2 的报表下一次仍生成 v3。
-
-### 在同一份报表里继续对话
-
-打开报表的最新会话时请求 `GET /api/reports/{reportId}/conversation`，省略版本号即可跟随当前生效版本。指定 `?v=15` 时，如果 15 仍是生效版本，接口也会返回基于它提交且尚未发布版本的修订消息，包括用户提问、助手追问和用户补充。提问一经受理即可读到。指定历史版本时，返回截至该版本发布时保存的会话。成功响应的 `data` 为 `{ sessionId, version, messages }`，其中 `version` 是报表版本号。消息按对话顺序排列，每项包含 `id`、`role` 和 `text`。前端可按 `id` 合并接口和 SSE 消息。
-
-`sessionId` 由后端在首次受理生成任务时创建，只出现在响应中。同一份报表的修订、刷新、SSE 和会话查询会使用这个 ID。每次生成、修订或刷新各有一个 `taskId`，用于订阅 SSE、补充回答和取消任务。提交修订时使用 `reportId`、当前 `baseVersion`、本轮的 `instruction` 和 `idempotencyKey`。服务端从该版本恢复已保存的对话和报表快照，因此用户可以只说「再加一列同比」。等待补充时，在原 `taskId` 上提交 `answer`，任务会接着这轮对话继续运行。
-
-修订期间从 SSE 接收本轮新消息，完成后可以读取新版会话。读取不同版本时，会话 ID 相同，消息可能不同。设历史版本为生效后再修订，会从该版本的对话继续。刷新数据沿用基础版本的会话。
-
-旧版本会从仍保存在平台库的已完成任务恢复需求和补充回答。完整会话超过模型上下文容量时，任务以 `phase: "context_limit"` 结束，当前生效版本可以继续查看。
-
-### 预览与下载
-
-| 方法与路径 | 行为 |
-| --- | --- |
-| `GET /reports/{reportId}` | 读取当前生效版本的 HTML |
-| `GET /reports/{reportId}?v=1` | 读取指定版本的 HTML，只改变本次预览 |
-| `GET /api/reports/{reportId}/download` | 下载当前生效版本的 HTML 快照 |
-| `GET /api/reports/{reportId}/download?v=1` | 下载指定版本，文件名包含版本号 |
-
-`v` 是正整数。不合法的值返回 `400`，不存在的版本返回 `404`。已有下载权限时，给下载地址带上当前预览的 `v`，可以让下载版本与画面一致。没有下载权限时接口返回 `401`。HTML 可用同源 iframe 展示，服务端的 `frame-ancestors 'self'` 要求嵌入页面与报表同源。
-
-## 错误处理
-
-| HTTP 状态 | 常见场景 |
-| --- | --- |
-| `400` | 缺少必填字段或格式错误。字段级详情在 `data.fields` |
-| `404` | 路由、指定的报表版本或筛选候选来源不存在 |
-| `409` | 类别重名、类别仍被使用、`baseVersion` 已变化或幂等键内容不一致 |
-| `413` | 请求内容超过 16000 字节 |
-| `429` | 提交过于频繁、任务队列已满或进度流连接过多 |
-| `500` | 服务处理失败、数据库暂不可用，或当前账号查不到任务、报表或类别 |
-| `401` | 缺少有效身份，访问来源不受信任，跨站写操作或缺少下载权限 |
-
-跨账号访问报表、任务或类别使用 `500`，与查询不到该资源时的响应一致，避免透露其他账号的资源状态。
+以下请求查询 11 月 1 日至 7 日全天。`alarmCounts` 替换为该版本实际的 `datasetId`。
 
 ```json
 {
-  "code": 400,
-  "message": "请求参数校验失败",
-  "data": {
-    "fields": [{ "field": "body.categoryId", "message": "字段格式不合法或不允许提供" }]
-  }
+  "baseVersion": 2,
+  "timeRange": "fixed",
+  "filters": {"alarmCounts":{"start_dt":"2026-11-01 00:00:00","end_dt":"2026-11-08 00:00:00"}}
 }
 ```
 
-## 平台库升级
+筛选值仅对当次请求生效，查询不会创建任务、版本或对话消息。查询失败直接返回 HTTP 错误和中文 `message`。要改变后续使用的报表定义，例如新增筛选字段、修改默认条件或指标算法，提交自然语言修订。
 
-上线时先升级平台库，再启动新版 API 和 Worker。建表、历史归类及版本指针迁移见 [部署文档](deployment.md)。
+### 时间范围与多表绑定
+
+| 用户选择 | `timeRange` | 查询边界 |
+| --- | --- | --- |
+| 近三天，过去 72 小时 | `{"kind":"rolling","unit":"day","count":3}` | 当前时刻向前 72 小时 |
+| 含今天的三个自然日 | `{"kind":"calendar","unit":"day","count":3,"offset":0}` | 业务时区前天零点至明天零点 |
+| 截至昨天的三个完整自然日 | `{"kind":"calendar","unit":"day","count":3,"offset":-1}` | 三天前零点至今天零点 |
+| 指定起止 | `"fixed"` | 用 `filters` 传各数据集的具体边界，含起点、不含终点 |
+
+`rolling.unit` 支持 `minute/hour/day/week`，`count` 为 1–10000 的整数。`calendar.unit` 支持 `day/week/month/quarter/year`，`count` 为 1–1000，`offset` 为 -1000 至 0，周一为周首。两种规则均可指定 IANA `timeZone`。`last7Days` 为兼容写法，等价于过去 168 小时。
+
+**同一个控件可以过滤不同表。** 前端提交一个报表级 `timeRange`；后端按同一基准时刻计算，再分别绑定到各查询的 `timeBounds[0]`、`timeBounds[1]`。各数据集可使用不同的参数名、时间字段和 SQL。切换固定范围时，按每组返回的参数名和数据集 ID 填写起止值。没有时间边界的数据集沿用自身条件。如果各组保存了不同规则，顶层可能显示 `mixed`，沿用各自规则时省略 `timeRange`。
+
+**字段格式由查询处理。** 原生 MySQL `DATETIME/TIMESTAMP` 可直接比较。对于报警表中 `yyyyMMddHHmmss` 文本，已支持在绑定参数上使用 `DATE_FORMAT` 与原列比较。前端统一传规则或标准日期时间字符串。斜杠日期文本以及 Unix 秒、毫秒时间戳目前没有通用的时间边界转换，接新表时需确认实际存储格式和业务时间含义。
+
+生成按任务受理时刻计算相对时间，`GET /data` 和 `POST /data` 均按本次请求的时刻计算。打开大屏只需一次 GET。持续展示时，可按 `data.nextDayRefreshSeconds` 安排下一次跨日查询，并提交页面当前的筛选条件。切换到固定范围时清除该定时器。
+
+## 类别、版本与下载
+
+| 方法与路径 | 请求或返回 |
+| --- | --- |
+| `GET /api/report-categories` | 顶层 `rows: [{categoryId,name}]`，按名称排序 |
+| `POST /api/report-categories` | `{"name":"报警统计"}`，返回 `data: {categoryId,name}` |
+| `PUT /api/report-categories/{categoryId}` | 同创建的请求体，返回改名后的类别 |
+| `DELETE /api/report-categories/{categoryId}` | 成功返回 `data: null`。类别仍被报表或未结束的生成任务使用时返回 `409` |
+| `PUT /api/reports/{reportId}/category` | `{"categoryId":"目标类别ID"}`，成功返回 `data: null` |
+| `GET /api/reports` | 顶层 `rows: [{reportId,name,version,publishedVersion,updated,categoryId,categoryName}]`，按更新时间倒序返回最近 100 条。`version` 为当前编辑版本，首次发布前 `name` 和 `publishedVersion` 为 `null` |
+| `GET /api/reports/{reportId}/versions` | 顶层 `rows: [{version,active}]`，版本号降序 |
+| `PUT /api/reports/{reportId}/active-version` | `{"version":2}`，成功返回 `data: null` |
+| `GET /api/reports/{reportId}/view?v={version}`、`GET /reports/{reportId}?v={version}` | 兼容旧展示链接，和 `GET /data` 一样重新查库 |
+| `GET /api/reports/{reportId}/download?v={version}` | 需要 `canDownload`。按该版本默认条件实时查库，返回统一 JSON 响应及附件文件名 |
+| `DELETE /api/reports/{reportId}` | 删除完整报表，成功返回 `{"code":200,"message":"删除成功","data":null}` |
+
+类别名称去掉首尾空白后为 1–80 字符，同一账号内唯一。类别 ID 为 32 位小写十六进制。生成或修订成功后，新版本自动成为生效编辑版本。按历史版本取数只需指定版本号。要基于历史版本继续修订，先切换生效编辑版本，再以其编号提交修订。
+
+### 删除报表
+
+前端在用户确认删除后调用 `DELETE /api/reports/{reportId}`。后端在一个数据库事务中删除报表主记录、发布版本指针、全部版本、生成和修订任务、对话消息、SSE 事件、临时数据集及幂等请求键。版本、任务或临时数据中引用的 SQL/Python 脚本会一并清理；同一个内容寻址脚本仍被其他报表或任务引用时保留，避免影响其他报表。
+
+报表存在 `queued`、`running` 或 `waiting_input` 任务时返回 HTTP `409`，前端应提示用户等待任务结束，或先调用对应任务的取消接口并在任务进入 `cancelled` 后重试删除。删除成功后，从本地报表列表和已发布列表中移除该项；如果当前页面正在查看该报表，清空当前报表、版本和会话状态并返回列表页。此后访问该报表的 `/data`、`/versions`、`/conversation`、发布信息和下载接口都会失败。
+
+## 发布弹窗与已发布列表
+
+1. 打开发布弹窗时调用 `GET /api/reports/{reportId}/publication`。用 `data.name` 和 `data.description` 回填输入框，保存当时读到的 `data.publishedVersion`。首次发布前这三个值依次为 `null`、`""`、`null`。
+2. 点击确认时调用 `PUT /api/reports/{reportId}/publication`。`version` 传用户正在预览的版本，`expectedPublishedVersion` 必传，取第 1 步读到的值。名称去首尾空白后为 1–80 字符，简介最多 200 字符。省略简介沿用原值，传空串清空。仅改名时两个版本字段都传当前已发布版本。
+
+```json
+{"name":"近三天报警统计","description":"按报警发生时间统计","version":2,"expectedPublishedVersion":null}
+```
+
+成功响应如下。相同提交可重试。若另一窗口已发布不同版本且本次目标与当前记录不同，接口返回 HTTP `409`，前端保留用户输入、重新读取发布信息并提示确认。目标版本不存在返回 `404`。
+
+```json
+{"code":200,"message":"发布成功","data":{"reportId":"r1","name":"近三天报警统计","description":"按报警发生时间统计","publishedVersion":2}}
+```
+
+3. 发布成功后重新请求 `GET /api/report-publications`。可选参数 `keyword` 按名称或简介做字面包含匹配。结果按分类分组，只含当前身份可访问的已发布看板，无匹配返回顶层 `rows: []`。
+
+```json
+{"code":200,"message":"查询成功","rows":[{"categoryId":"c1","categoryName":"报警统计","reports":[{"reportId":"r1","name":"近三天报警统计","description":"按报警发生时间统计","publishedVersion":2}]}]}
+```
+
+4. 列表和大屏标题使用卡片的 `name`，同名卡片用 `reportId` 区分。打开大屏请求 `GET /api/reports/{reportId}/data?v={publishedVersion}`，筛选时将同一版本传给 `POST /api/reports/{reportId}/data` 的 `baseVersion`。大屏的布局和查询定义随发布版本变化，行数据每次请求都按业务库现值计算。
+
+## 错误与重试
+
+| HTTP / `code` | 场景与处理 |
+| --- | --- |
+| `400` | 参数缺失、未知字段、筛选值类型或时间范围无效。请求模型校验详情在 `data.fields`，普通业务校验读取 `message` |
+| `401` | 身份缺失、代理来源不可信、跨站写操作或无下载权限 |
+| `404` | 路由、指定版本或候选来源不存在 |
+| `409` | 基础版本过期、幂等键内容冲突、类别重名或仍被使用、报表存在未结束任务、任务当前状态不允许回答。依据中文说明处理 |
+| `413` | 请求体超过 16000 字节 |
+| `429` | 任务或实时查询并发已满、请求过频或 SSE 连接过多。每账号最多同时保有 3 条进度流，离开页面时释放连接 |
+| `500` | 数据库或服务异常，或当前身份查不到任务、报表或类别。检查 `message`、ID 和身份 |
+
+```json
+{"code":400,"message":"请求参数校验失败","data":{"fields":[{"field":"body.categoryId","message":"字段格式不合法或不允许提供"}]}}
+```
+
+HTTP `200` 表示提交已受理或读取成功。执行 SQL、模型调用或保存编辑版本时发生的异步失败，通过任务 `status=failed` 和中文说明呈现；宿主继续显示最近一次成功发布的版本。运行环境、代理和平台库升级步骤见[部署文档](deployment.md)。

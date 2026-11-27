@@ -12,7 +12,7 @@ def read_page(fragment):
     try:
         return ET.fromstring("<page>" + fragment + "</page>")
     except ET.ParseError:
-        raise Failure("页面标签需要成对闭合，组件写作 <block ref=\"1\"/>") from None
+        raise Failure('页面标签需要成对闭合，组件写作 <block ref="1"/>') from None
 
 
 def page_parts(fragment, count):
@@ -27,7 +27,7 @@ def page_parts(fragment, count):
         if tag == "block":
             ref = attrs.pop("ref", "")
             if attrs or len(node) or (node.text or "").strip() or not re.fullmatch(r"[1-9][0-9]{0,5}", ref):
-                raise Failure("组件须使用 <block ref=\"序号\"/>")
+                raise Failure('组件须使用 <block ref="序号"/>')
             parts.append(int(ref))
             refs.append(int(ref))
             return
@@ -40,11 +40,12 @@ def page_parts(fragment, count):
         span = attrs.pop("span", "12")
         accent = attrs.pop("accent", "")
         opened = attrs.pop("open", None) if tag == "details" else None
-        if (attrs or not re.fullmatch(r"[1-9]|1[0-2]", span)
-                or accent and not re.fullmatch(r"#[0-9a-fA-F]{6}", accent)):
+        if attrs or not re.fullmatch(r"[1-9]|1[0-2]", span) or accent and not re.fullmatch(r"#[0-9a-fA-F]{6}", accent):
             raise Failure("页面仅支持 span（1 至 12）、accent（六位色值）和 details 的 open 属性")
         style = f"--page-span:{span}" + (f";--accent:{accent}" if accent else "")
-        parts.append(Markup(f'<{tag} class="page-{tag}" style="{style}"' + (" open" if opened is not None else "") + ">"))
+        parts.append(
+            Markup(f'<{tag} class="page-{tag}" style="{style}"' + (" open" if opened is not None else "") + ">")
+        )
         if node.text:
             parts.append(escape(node.text))
         for child in node:

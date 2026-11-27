@@ -7,14 +7,21 @@ import time
 from collections import defaultdict
 
 from pymysql.constants import FIELD_TYPE
-from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import bindparam, text
+from sqlalchemy.exc import DBAPIError, StatementError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
-from ..config import Failure
+from ..config import QUERY_CONCURRENCY, Failure
 from ..database import mysql_engine
 from ..diagnostics import logger, operation, task_id
 from ..tasks.store import dumps, uid
-from .policy import FUNCTIONS, IDENTIFIER, validate
+from .policy import BLOCKED_FUNCTIONS, FUNCTIONS, IDENTIFIER, MYSQL_ANALYTIC_FUNCTIONS, validate
+
+
+def database_error_reason(error):
+    values = getattr(getattr(error, "orig", None), "args", ())
+    reason = next((value.strip() for value in reversed(values) if isinstance(value, str) and value.strip()), "")
+    return reason or str(getattr(error, "orig", error)).strip() or type(error).__name__
 
 
 def cell(value):
@@ -32,31 +39,57 @@ def cell(value):
 class QueryService:
     def __init__(self, settings):
         self.settings = settings
-        self.engine = mysql_engine(settings.mysql_url.get_secret_value(), settings.max_active)
+        self.engine = mysql_engine(
+            settings.mysql_url.get_secret_value(), QUERY_CONCURRENCY, pool_timeout=settings.query_seconds + 5
+        )
+        self.native_functions = None
 
     def authorized_tables(self, policy, cancelled=None):
         result = {}
         started = time.monotonic()
         with self.engine.connect() as conn:
+            if self.native_functions is None:
+                names = set(MYSQL_ANALYTIC_FUNCTIONS)
+                for category in (
+                    "Aggregate Functions and Modifiers",
+                    "Bit Functions",
+                    "Cast Functions and Operators",
+                    "Comparison Operators",
+                    "Date and Time Functions",
+                    "Flow Control Functions",
+                    "Numeric Functions",
+                    "String Functions",
+                    "Window Functions",
+                ):
+                    try:
+                        topics = conn.exec_driver_sql("HELP %s", (category,)).all()
+                    except DBAPIError:
+                        break
+                    names.update(
+                        row[1]
+                        for row in topics
+                        if len(row) == 3 and row[2] == "N" and re.fullmatch(r"[A-Z][A-Z0-9_]*", row[1])
+                    )
+                self.native_functions = names - BLOCKED_FUNCTIONS
             for database in sorted(policy.tables.keys() | policy.table_families.keys()):
                 result[database] = {}
-                for table, columns in sorted(policy.tables.get(database, {}).items()):
-                    if (
-                        cancelled is not None
-                        and cancelled.is_set()
-                        or time.monotonic() - started > self.settings.query_seconds
-                    ):
+                configured = policy.tables.get(database, {})
+                if configured:
+                    if (cancelled and cancelled.is_set()) or time.monotonic() - started > self.settings.query_seconds:
                         raise Failure("元数据发现已停止或超时", 503)
-                    rows = conn.execute(
-                        text(
-                            "SELECT COLUMN_NAME,DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=:db AND TABLE_NAME=:tbl ORDER BY ORDINAL_POSITION"
-                        ),
-                        {"db": database, "tbl": table},
-                    ).all()
-                    actual = {row[0]: row[1] for row in rows if columns == "*" or row[0] in columns}
-                    if not actual or columns != "*" and set(actual) != set(columns):
-                        raise Failure("授权元数据不可用，请联系管理员", 503)
-                    result[database][table] = actual
+                    statement = text(
+                        "SELECT TABLE_NAME,COLUMN_NAME,DATA_TYPE FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA=:db AND TABLE_NAME IN :names ORDER BY TABLE_NAME,ORDINAL_POSITION"
+                    ).bindparams(bindparam("names", expanding=True))
+                    for table, column, data_type in conn.execute(
+                        statement, {"db": database, "names": list(configured)}
+                    ).all():
+                        if table in configured and (configured[table] == "*" or column in configured[table]):
+                            result[database].setdefault(table, {})[column] = data_type
+                    for table, columns in configured.items():
+                        actual = result[database].get(table)
+                        if not actual or columns != "*" and set(actual) != set(columns):
+                            raise Failure("授权元数据不可用，请联系管理员", 503)
                 for prefix, columns in sorted(policy.table_families.get(database, {}).items()):
                     if (
                         cancelled is not None
@@ -96,7 +129,12 @@ class QueryService:
 
     def metadata(self, policy, cancelled=None):
         result = self.authorized_tables(policy, cancelled)
-        return {"dialect": "mysql", "tables": result, "context": policy.context}
+        return {
+            "dialect": "mysql",
+            "tables": result,
+            "context": policy.context,
+            "allowedFunctions": sorted(FUNCTIONS | self.native_functions),
+        }
 
     @staticmethod
     def model_metadata(metadata, policy):
@@ -114,11 +152,50 @@ class QueryService:
                     families.setdefault(database, {})[prefix] = [
                         {"tables": members, "columns": dict(columns)} for columns, members in variants.items()
                     ]
-        return dict(metadata, tables=tables, tableFamilies=families, allowedFunctions=sorted(FUNCTIONS))
+        return dict(
+            metadata,
+            tables=tables,
+            tableFamilies=families,
+            allowedFunctions=metadata.get("allowedFunctions", sorted(FUNCTIONS | MYSQL_ANALYTIC_FUNCTIONS)),
+        )
+
+    @staticmethod
+    def describe_tables(metadata, policy, requested):
+        view = QueryService.model_metadata(metadata, policy)
+        columns = {
+            f"{db}.{name}": set(fields) for db, tables in view["tables"].items() for name, fields in tables.items()
+        }
+        for db, families in view["tableFamilies"].items():
+            for name, variants in families.items():
+                columns[f"{db}.{name}"] = {c for variant in variants for c in variant["columns"]}
+        if any(name not in columns for name in requested):
+            return {"message": "请选择目录中可用的完整库表名。"}
+        for key in ("tables", "tableFamilies"):
+            subset = {}
+            for db, entries in view[key].items():
+                found = {name: fields for name, fields in entries.items() if f"{db}.{name}" in requested}
+                if found:
+                    subset[db] = found
+            view[key] = subset
+        notes = {}
+        for name in requested:
+            entry = policy.table_metadata.get(name)
+            if entry:
+                notes[name] = {
+                    "description": entry.description,
+                    "columns": {c: note for c, note in entry.columns.items() if c in columns[name]},
+                    "relations": [
+                        r.model_dump(exclude_defaults=True)
+                        for r in entry.relations
+                        if r.column in columns[name] and r.target_column in columns.get(r.target_table, ())
+                    ],
+                }
+        return dict(view, tableMetadata=notes)
 
     def execute(self, sql, parameters, policy, cancelled, progress=None, authorized_tables=None):
         ref = uid()
         with operation("数据库查询", queryRef=ref) as info:
+
             def stage(phase):
                 info["phase"] = phase
                 logger.info("taskId=%s queryRef=%s 查询阶段=%s", task_id.get(), ref, phase)
@@ -138,12 +215,15 @@ class QueryService:
                 self.authorized_tables(policy, cancelled) if getattr(policy, "table_families", {}) else policy.tables
             )
         try:
-            checked = validate(sql, parameters, tables)
+            checked = validate(sql, parameters, tables, native_functions=getattr(self, "native_functions", None))
         except Failure as error:
             # The validator uses fixed messages. SQL and bind values may contain business data.
             logger.warning(
                 "taskId=%s queryRef=%s SQL 校验拒绝 code=%s rule=%s",
-                task_id.get(), query_ref, error.code, error.message,
+                task_id.get(),
+                query_ref,
+                error.code,
+                error.message,
             )
             raise
         if cancelled.is_set():
@@ -209,12 +289,22 @@ class QueryService:
                         result.close()
                 finally:
                     conn.rollback()
+        except PoolTimeout:
+            raise Failure("数据库连接繁忙，请稍后重试", 503) from None
+        except StatementError as error:
+            reason = database_error_reason(error)
+            logger.warning("taskId=%s MySQL 查询参数绑定失败 reason=%s", task_id.get(), reason)
+            raise Failure(reason) from None
         except DBAPIError as error:
             number = error.orig.args[0] if error.orig.args else None
-            logger.warning("taskId=%s MySQL 查询错误 errno=%s", task_id.get(), number if isinstance(number, int) else "-")
-            if number in (1054, 1064, 1055):
-                raise Failure("查询字段、分组或语法需要调整") from None
-            raise Failure("数据库查询不可用或超时，请稍后重试", 503) from None
+            reason = database_error_reason(error)
+            logger.warning(
+                "taskId=%s MySQL 查询错误 errno=%s reason=%s",
+                task_id.get(),
+                number if isinstance(number, int) else "-",
+                reason,
+            )
+            raise Failure(reason) from None
         return dict(
             datasetId=uid(),
             sql=checked,

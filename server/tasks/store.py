@@ -5,15 +5,20 @@ import re
 import time
 import uuid
 from contextlib import contextmanager, suppress
-from datetime import datetime
 
 from ..config import Failure
 from ..database import mysql_engine
 from ..diagnostics import logger
-from ..reports.refresh import refresh_parameters
 
 TERMINAL = {"completed", "failed", "cancelled"}
+LEGACY_EVENTS = "JSON_EXTRACT(body, '$.type') IS NULL"
+TECHNICAL_PHASES = ("model", "model_stream", "validate", "plan", "query", "reading", "check", "sandbox")
+PUBLIC_EVENTS = "1=1"
+SCRIPT_PATH = re.compile(r"scripts/([0-9a-f]{64})\.(?:py|sql)")
 MESSAGES = {
+    "scope_analysis": "已确定探索目标",
+    "explore": "正在验证分析维度",
+    "choose_visuals": "正在根据查询结果选择展示方式",
     "denied": "当前数据权限或查询策略不允许本次操作",
     "conflict": "任务或报表状态已变化，请基于最新版本重试",
     "unavailable": "数据库或模型服务暂不可用，请检查配置后重试",
@@ -39,6 +44,7 @@ MESSAGES = {
     "tool_error": "报表工具执行异常",
     "layout": "正在整理报表内容与展示方案",
     "refresh": "正在读取已保存的查询条件",
+    "refresh_retired": "刷新已改为实时取数，请重新查询报表数据",
     "reuse": "已读取原报表数据",
     "render": "正在生成概述与图表",
     "publish": "正在保存报表版本",
@@ -98,8 +104,39 @@ def uid():
     return uuid.uuid4().hex
 
 
+def work_activity(kind, title, parent=None, *, activity_id=None, status="queued", detail=None, **public):
+    item = dict(
+        activityId=activity_id or uid(),
+        kind=kind,
+        title=title.strip()[:240],
+        status=status,
+        attempt=1,
+    )
+    if parent:
+        item["parentActivityId"] = parent
+    if detail:
+        item["detail"] = detail.strip()[:500]
+    item.update(public)
+    return item
+
+
+def query_activity(title, parent=None):
+    return work_activity("query", title or "执行查询", parent)
+
+
 def dumps(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def script_paths(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "scriptPath" and isinstance(item, str) and SCRIPT_PATH.fullmatch(item):
+                yield item
+            yield from script_paths(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from script_paths(item)
 
 
 def user_message(task_id, text, answer_number=0):
@@ -116,6 +153,46 @@ def task_event(row):
     if "assistantMessage" in data:
         data["conversationMessage"] = data["assistantMessage"]
     return data
+
+
+def public_event(row, session_id):
+    data = task_event(row)
+    kind = data.get("type", "task.updated")
+    event = dict(
+        schemaVersion=2,
+        type=kind,
+        sessionId=session_id,
+        taskId=data["taskId"],
+        eventId=row["seq"],
+        occurredAt=data["serverTime"],
+    )
+    if kind == "activity.updated":
+        return event | {"activity": data["activity"]}
+    if kind == "message.upserted":
+        return event | {"item": data["item"]}
+    event.update(
+        {
+            key: data[key]
+            for key in (
+                "status",
+                "phase",
+                "message",
+                "detail",
+                "serverTime",
+                "phaseStartedAt",
+                "queueReason",
+                "clarification",
+                "conversationMessage",
+                "reportId",
+                "version",
+            )
+            if key in data
+        }
+    )
+    event["cancelRequested"] = data["phase"] == "cancelling"
+    if event["status"] == "completed":
+        event["result"] = {"reportId": data["reportId"], "version": data["version"]}
+    return event
 
 
 class Store:
@@ -150,25 +227,9 @@ class Store:
                     "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='versions'"
                 )
             }
-            if "html_path" not in columns:
-                db.exec_driver_sql("ALTER TABLE versions ADD COLUMN html_path VARCHAR(255) NULL AFTER definition")
-            if "html" in columns:
-                rows = (
-                    db.exec_driver_sql("SELECT report_id,version,html FROM versions WHERE html_path IS NULL")
-                    .mappings()
-                    .all()
-                )
-                for row in rows:
-                    relative = f"{row['report_id']}/v{row['version']}-legacy.html"
-                    self.write_report(relative, row["html"])
-                    db.exec_driver_sql(
-                        "UPDATE versions SET html_path=%s WHERE report_id=%s AND version=%s",
-                        (relative, row["report_id"], row["version"]),
-                    )
-                if db.exec_driver_sql("SELECT COUNT(*) FROM versions WHERE html_path IS NULL").scalar_one():
-                    raise Failure("历史报表文件迁移未完成，请检查存储目录", 503)
-                db.exec_driver_sql("ALTER TABLE versions MODIFY html_path VARCHAR(255) NOT NULL")
-                db.exec_driver_sql("ALTER TABLE versions DROP COLUMN html")
+            for column in ("html", "html_path"):
+                if column in columns:
+                    db.exec_driver_sql(f"ALTER TABLE versions DROP COLUMN {column}")
             report_columns = set(db.exec_driver_sql("SHOW COLUMNS FROM reports").scalars())
             if "version" in report_columns:
                 if "category_id" not in report_columns:
@@ -185,17 +246,64 @@ class Store:
                     MODIFY category_id CHAR(32) NOT NULL,
                     ADD CONSTRAINT reports_category_fk FOREIGN KEY(owner,category_id) REFERENCES report_categories(owner,id),
                     ADD CONSTRAINT reports_active_version_fk FOREIGN KEY(id,active_version) REFERENCES versions(report_id,version)""")
+            additions = {
+                "name": "VARCHAR(80) NULL",
+                "description": "VARCHAR(200) NOT NULL DEFAULT ''",
+                "published_version": "INT NULL",
+            }
+            changes = [f"ADD COLUMN {name} {sql}" for name, sql in additions.items() if name not in report_columns]
+            if not db.exec_driver_sql(
+                "SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() "
+                "AND TABLE_NAME='reports' AND CONSTRAINT_NAME='reports_published_version_fk'"
+            ).scalar():
+                changes.append(
+                    "ADD CONSTRAINT reports_published_version_fk FOREIGN KEY(id,published_version) "
+                    "REFERENCES versions(report_id,version)"
+                )
+            if changes:
+                db.exec_driver_sql("ALTER TABLE reports " + ", ".join(changes))
+            if not db.exec_driver_sql(
+                "SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() "
+                "AND TABLE_NAME='report_categories' AND INDEX_NAME='report_category_id'"
+            ).scalar():
+                db.exec_driver_sql("ALTER TABLE report_categories ADD UNIQUE KEY report_category_id(id)")
+            if not db.exec_driver_sql(
+                "SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() "
+                "AND TABLE_NAME='reports' AND CONSTRAINT_NAME='reports_shared_category_fk'"
+            ).scalar():
+                db.exec_driver_sql(
+                    "ALTER TABLE reports ADD CONSTRAINT reports_shared_category_fk "
+                    "FOREIGN KEY(category_id) REFERENCES report_categories(id)"
+                )
+            if db.exec_driver_sql(
+                "SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() "
+                "AND TABLE_NAME='reports' AND CONSTRAINT_NAME='reports_category_fk'"
+            ).scalar():
+                db.exec_driver_sql("ALTER TABLE reports DROP FOREIGN KEY reports_category_fk")
 
         self.migrate_inline_scripts()
 
     def migrate_inline_scripts(self):
         for table, keys, paths in (
             ("datasets", ("id",), ("$.script", "$.filterSources.*.script")),
-            ("versions", ("report_id", "version"), ("$.dataset.script", "$.dataset.filterSources.*.script",
-                                                    "$.datasets.*.script", "$.datasets.*.filterSources.*.script")),
+            (
+                "versions",
+                ("report_id", "version"),
+                (
+                    "$.dataset.script",
+                    "$.dataset.filterSources.*.script",
+                    "$.datasets.*.script",
+                    "$.datasets.*.filterSources.*.script",
+                ),
+            ),
         ):
-            select = (f"SELECT {','.join(keys)},definition FROM {table} WHERE JSON_CONTAINS_PATH(definition,'one',"
-                      + ",".join(["%s"] * len(paths)) + ") ORDER BY " + ",".join(keys) + " LIMIT 16 FOR UPDATE")
+            select = (
+                f"SELECT {','.join(keys)},definition FROM {table} WHERE JSON_CONTAINS_PATH(definition,'one',"
+                + ",".join(["%s"] * len(paths))
+                + ") ORDER BY "
+                + ",".join(keys)
+                + " LIMIT 16 FOR UPDATE"
+            )
             update = f"UPDATE {table} SET definition=%s WHERE " + " AND ".join(key + "=%s" for key in keys)
             while True:
                 with self.engine.begin() as db:
@@ -232,11 +340,11 @@ class Store:
                     temporary.unlink()
             raise Failure("报表文件无法保存，请检查存储目录", 503) from None
 
-    def save_script(self, source):
+    def save_script(self, source, *, sql=False):
         if not isinstance(source, str) or not source.strip():
             raise Failure("查询脚本内容为空或格式不正确", 503)
         digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
-        relative = f"scripts/{digest}.py"
+        relative = f"scripts/{digest}.{'sql' if sql else 'py'}"
         if self.report_path(relative).is_file():
             self.read_script(relative)
         else:
@@ -244,7 +352,7 @@ class Store:
         return relative
 
     def read_script(self, relative):
-        match = re.fullmatch(r"scripts/([0-9a-f]{64})\.py", relative) if isinstance(relative, str) else None
+        match = SCRIPT_PATH.fullmatch(relative) if isinstance(relative, str) else None
         if not match:
             raise Failure("查询脚本文件路径不合法", 503)
         try:
@@ -262,23 +370,13 @@ class Store:
             result["script"] = self.read_script(result.pop("scriptPath"))
         elif not load and "script" in result:
             result["scriptPath"] = self.save_script(result.pop("script"))
-        elif not load and ("scriptPath" in result or result.get("queryVersion") == 2):
+        elif not load and ("scriptPath" in result or result.get("queryVersion") in (2, 3)):
             self.read_script(result.get("scriptPath"))
         if "filterSources" in result:
             result["filterSources"] = {
                 name: self.dataset_scripts(source, load=load) for name, source in result["filterSources"].items()
             }
         return result
-
-    def read_report(self, relative):
-        try:
-            return self.report_path(relative).read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            raise Failure("报表文件暂不可用，请检查存储目录", 503) from None
-
-    def delete_report(self, relative):
-        with suppress(OSError):
-            self.report_path(relative).unlink()
 
     @contextmanager
     def db(self, write=False):
@@ -320,16 +418,79 @@ class Store:
             phaseStartedAt=now,
         )
         body.update(extra)
+        message = body.get("assistantMessage") or body.get("conversationMessage")
+        if message:
+            self.write_public_events(db, task_id, [dict(type="message.upserted", item=message)], now)
+        if status in {"cancelled", "failed"}:
+            rows = db.exec_driver_sql(
+                "SELECT body FROM events WHERE task_id=%s AND JSON_EXTRACT(body,'$.type')='activity.updated' ORDER BY seq",
+                (task_id,),
+            ).scalars()
+            activities = {}
+            for entry in rows:
+                activity = json.loads(entry)["activity"]
+                activities[activity["activityId"]] = activity
+            self.write_public_events(
+                db,
+                task_id,
+                [
+                    dict(
+                        type="activity.updated",
+                        activity=a
+                        | {
+                            "status": "cancelled" if a["status"] == "queued" else status,
+                            "finishedAt": now,
+                            "detail": "任务结束，此项尚未开始执行。"
+                            if a["status"] == "queued"
+                            else "任务已停止，此项未完成。",
+                        },
+                    )
+                    for a in activities.values()
+                    if a["status"] in {"running", "queued"}
+                ],
+                now,
+            )
         db.exec_driver_sql("INSERT INTO events(task_id,body) VALUES(%s,%s)", (task_id, dumps(body)))
         logger.info("taskId=%s status=%s phase=%s %s", task_id, status, phase, body["message"])
 
+    def write_public_events(self, db, task_id, entries, now):
+        if entries:
+            db.exec_driver_sql(
+                "INSERT INTO events(task_id,body) VALUES(%s,%s)",
+                [(task_id, dumps(dict(taskId=task_id, serverTime=now, **entry))) for entry in entries],
+            )
+
+    def activities(self, task_id, *items):
+        with self.db(True) as db:
+            status = db.exec_driver_sql("SELECT status FROM tasks WHERE id=%s", (task_id,)).scalar()
+            clarification_finished = status == "waiting_input" and all(
+                item["kind"] == "tool" and item.get("tool") == "request_clarification" and item["status"] == "succeeded"
+                for item in items
+            )
+            if status != "completed" and not clarification_finished:
+                self.guard(db, task_id)
+            self.write_public_events(
+                db, task_id, [dict(type="activity.updated", activity=item) for item in items], time.time()
+            )
+
+    def model_metrics(self, task_id, metrics):
+        with self.db(True) as db:
+            task, _ = self.guard(db, task_id)
+            usage = json.loads(task["budget_usage"] or "{}")
+            usage["modelMetrics"] = metrics
+            db.exec_driver_sql("UPDATE tasks SET budget_usage=%s WHERE id=%s", (dumps(usage), task_id))
+
     def sync_queue(self, db, entering=None, extra=None):
-        rows = db.exec_driver_sql("""
+        rows = (
+            db.exec_driver_sql("""
             SELECT t.id,t.owner,t.session,t.status,
                 (SELECT JSON_UNQUOTE(JSON_EXTRACT(e.body,'$.queueReason')) FROM events e
                  WHERE t.status='queued' AND e.task_id=t.id ORDER BY e.seq DESC LIMIT 1) AS previous
             FROM tasks t WHERE t.status IN ('running','waiting_input','queued') ORDER BY t.created,t.id
-        """).mappings().all()
+        """)
+            .mappings()
+            .all()
+        )
         blockers = {(r["owner"], r["session"]): r["status"] for r in rows if r["status"] != "queued"}
         running = sum(r["status"] == "running" for r in rows)
         eligible = None
@@ -345,8 +506,17 @@ class Store:
                 message, detail = QUEUE_MESSAGES[reason]
                 event_fields = extra if row["id"] == entering and extra else {}
                 # A new reason advances the SSE cursor while preserving the original queue timeout.
-                self.record_event(db, row["id"], "queued", "queued", time.time(), queueReason=reason,
-                                  message=message, detail=detail, **event_fields)
+                self.record_event(
+                    db,
+                    row["id"],
+                    "queued",
+                    "queued",
+                    time.time(),
+                    queueReason=reason,
+                    message=message,
+                    detail=detail,
+                    **event_fields,
+                )
         return eligible
 
     def guard(self, db, task_id):
@@ -358,35 +528,44 @@ class Store:
             raise Failure("数据权限已变化，请重新提交", 403)
         return task, policy
 
-    def progress(self, task_id, phase, *, returned_rows=None, truncated=None):
+    def progress(self, task_id, phase, *, returned_rows=None, truncated=None, detail=None, activity_id=None):
         with self.db(True) as db:
             self.guard(db, task_id)
             extra = {} if returned_rows is None else {"returnedRows": returned_rows, "truncated": bool(truncated)}
-            self.event(db, task_id, phase, **extra)
+            if detail:
+                extra["detail"] = detail
+            if activity_id:
+                extra["activityId"] = activity_id
+            if phase in TECHNICAL_PHASES:
+                self.record_event(db, task_id, phase, "running", time.time(), **extra)
+            else:
+                self.event(db, task_id, phase, **extra)
 
-    def categories(self, owner):
+    def categories(self):
         with self.db() as db:
             return [
                 dict(row)
                 for row in db.exec_driver_sql(
-                    "SELECT id AS categoryId,name FROM report_categories WHERE owner=%s ORDER BY name", (owner,)
+                    "SELECT id AS categoryId,name FROM report_categories ORDER BY name,id"
                 ).mappings()
             ]
 
-    def category(self, db, owner, category_id):
-        if not db.exec_driver_sql(
-            "SELECT 1 FROM report_categories WHERE owner=%s AND id=%s", (owner, category_id)
-        ).scalar():
+    def category(self, db, category_id):
+        if not db.exec_driver_sql("SELECT 1 FROM report_categories WHERE id=%s", (category_id,)).scalar():
             raise Failure("报表类别不存在", 500)
 
     def save_category(self, owner, name, category_id=None):
         with self.db(True) as db:
             if category_id is not None:
-                self.category(db, owner, category_id)
-            existing = db.exec_driver_sql(
-                "SELECT id FROM report_categories WHERE owner=%s AND name=%s", (owner, name)
-            ).scalar()
-            if existing and existing != category_id:
+                current_name = db.exec_driver_sql(
+                    "SELECT name FROM report_categories WHERE id=%s", (category_id,)
+                ).scalar()
+                if current_name is None:
+                    raise Failure("报表类别不存在", 500)
+                if current_name == name:
+                    return dict(categoryId=category_id, name=name)
+            existing = db.exec_driver_sql("SELECT 1 FROM report_categories WHERE name=%s LIMIT 1", (name,)).scalar()
+            if existing:
                 raise Failure("报表类别名称已存在", 409)
             if category_id is None:
                 category_id = uid()
@@ -394,26 +573,25 @@ class Store:
                     "INSERT INTO report_categories(owner,id,name) VALUES(%s,%s,%s)", (owner, category_id, name)
                 )
             else:
-                db.exec_driver_sql(
-                    "UPDATE report_categories SET name=%s WHERE owner=%s AND id=%s", (name, owner, category_id)
-                )
+                db.exec_driver_sql("UPDATE report_categories SET name=%s WHERE id=%s", (name, category_id))
         return dict(categoryId=category_id, name=name)
 
     def remove_category(self, owner, category_id):
         with self.db(True) as db:
-            self.category(db, owner, category_id)
-            if db.exec_driver_sql(
-                "SELECT 1 FROM reports WHERE owner=%s AND category_id=%s LIMIT 1", (owner, category_id)
+            if not db.exec_driver_sql(
+                "SELECT 1 FROM report_categories WHERE owner=%s AND id=%s", (owner, category_id)
             ).scalar():
+                raise Failure("报表类别不存在或当前用户无权删除", 500)
+            if db.exec_driver_sql("SELECT 1 FROM reports WHERE category_id=%s LIMIT 1", (category_id,)).scalar():
                 raise Failure("该类别仍有关联报表，请先移动报表", 409)
             if db.exec_driver_sql(
-                """SELECT 1 FROM tasks WHERE owner=%s AND kind='generate'
+                """SELECT 1 FROM tasks WHERE kind='generate'
                 AND status IN ('queued','running','waiting_input')
                 AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.categoryId'))=%s LIMIT 1""",
-                (owner, category_id),
+                (category_id,),
             ).scalar():
                 raise Failure("该类别仍有待处理的报表任务", 409)
-            db.exec_driver_sql("DELETE FROM report_categories WHERE owner=%s AND id=%s", (owner, category_id))
+            db.exec_driver_sql("DELETE FROM report_categories WHERE id=%s", (category_id,))
 
     def legacy_category(self, db, owner):
         db.exec_driver_sql(
@@ -424,10 +602,11 @@ class Store:
             "SELECT id FROM report_categories WHERE owner=%s AND name='未分类'", (owner,)
         ).scalar_one()
 
-    def report_record(self, db, report_id, owner, policy):
+    def report_record(self, db, report_id, policy, *, for_update=False):
         report = (
             db.exec_driver_sql(
-                "SELECT * FROM reports WHERE id=%s AND owner=%s AND scope=%s", (report_id, owner, policy.fingerprint())
+                "SELECT * FROM reports WHERE id=%s AND scope=%s" + (" FOR UPDATE" if for_update else ""),
+                (report_id, policy.fingerprint()),
             )
             .mappings()
             .first()
@@ -436,17 +615,146 @@ class Store:
             raise Failure("报表不存在或当前权限不可访问", 500)
         return report
 
-    def report_versions(self, report_id, owner, policy):
+    def remove_report(self, report_id, owner, policy):
+        quarantined = []
+        try:
+            with self.db(True) as db:
+                report = self.report_record(db, report_id, policy, for_update=True)
+                if report["owner"] != owner:
+                    raise Failure("当前用户无权删除该报表", 500)
+                task_rows = (
+                    db.exec_driver_sql(
+                        """SELECT id,status,payload FROM tasks WHERE scope=%s AND
+                    (report_id=%s OR session=%s OR JSON_UNQUOTE(JSON_EXTRACT(payload,'$.reportId'))=%s)
+                    FOR UPDATE""",
+                        (policy.fingerprint(), report_id, "report-" + report_id, report_id),
+                    )
+                    .mappings()
+                    .all()
+                )
+                if any(row["status"] in {"queued", "running", "waiting_input"} for row in task_rows):
+                    raise Failure("报表仍有未结束任务，请先等待任务完成或取消任务", 409)
+
+                candidates = set()
+                for definition in db.exec_driver_sql(
+                    "SELECT definition FROM versions WHERE report_id=%s", (report_id,)
+                ).scalars():
+                    candidates.update(script_paths(json.loads(definition)))
+                task_ids = [row["id"] for row in task_rows]
+                for row in task_rows:
+                    candidates.update(script_paths(json.loads(row["payload"])))
+                if task_ids:
+                    placeholders = ",".join(["%s"] * len(task_ids))
+                    for definition in db.exec_driver_sql(
+                        f"SELECT definition FROM datasets WHERE task_id IN ({placeholders})", tuple(task_ids)
+                    ).scalars():
+                        candidates.update(script_paths(json.loads(definition)))
+                    for table in ("request_keys", "events", "datasets"):
+                        db.exec_driver_sql(f"DELETE FROM {table} WHERE task_id IN ({placeholders})", tuple(task_ids))
+                    db.exec_driver_sql(f"DELETE FROM tasks WHERE id IN ({placeholders})", tuple(task_ids))
+                db.exec_driver_sql("DELETE FROM reports WHERE id=%s", (report_id,))
+                db.exec_driver_sql("DELETE FROM versions WHERE report_id=%s", (report_id,))
+
+                for relative in candidates:
+                    if any(
+                        db.exec_driver_sql(
+                            f"SELECT 1 FROM {table} WHERE JSON_SEARCH({column},'one',%s) IS NOT NULL LIMIT 1",
+                            (relative,),
+                        ).scalar()
+                        for table, column in (
+                            ("versions", "definition"),
+                            ("datasets", "definition"),
+                            ("tasks", "payload"),
+                        )
+                    ):
+                        continue
+                    path = self.report_path(relative)
+                    if not path.exists():
+                        continue
+                    temporary = path.with_name(f".{path.name}.{uid()}.delete")
+                    try:
+                        os.replace(path, temporary)
+                    except OSError:
+                        raise Failure("报表脚本无法清理，请检查存储目录", 503) from None
+                    quarantined.append((path, temporary))
+        except Exception:
+            for path, temporary in reversed(quarantined):
+                try:
+                    os.replace(temporary, path)
+                except OSError:
+                    logger.exception("恢复待删除报表脚本失败 path=%s", path)
+            raise
+        for _, temporary in quarantined:
+            try:
+                temporary.unlink()
+            except OSError:
+                logger.exception("清理已删除报表的脚本临时文件失败 path=%s", temporary)
+
+    def publication(self, report_id, policy, change=None):
         with self.db() as db:
-            report = self.report_record(db, report_id, owner, policy)
+            row = self.report_record(db, report_id, policy, for_update=change is not None)
+            current = dict(
+                reportId=report_id,
+                name=row["name"],
+                description=row["description"],
+                publishedVersion=row["published_version"],
+            )
+            if change is None:
+                return current
+            target = dict(
+                reportId=report_id,
+                name=change["name"],
+                description=change.get("description", row["description"]),
+                publishedVersion=change["version"],
+            )
+            if target == current:
+                return current
+            if change["expectedPublishedVersion"] != current["publishedVersion"]:
+                raise Failure("已发布版本已变化，请重新读取并确认", 409)
+            if not db.exec_driver_sql(
+                "SELECT 1 FROM versions WHERE report_id=%s AND version=%s", (report_id, target["publishedVersion"])
+            ).scalar():
+                raise Failure("报表版本不存在", 404)
+            db.exec_driver_sql(
+                "UPDATE reports SET name=%s,description=%s,published_version=%s,updated=%s WHERE id=%s",
+                (target["name"], target["description"], target["publishedVersion"], time.time(), report_id),
+            )
+            return target
+
+    def published_reports(self, policy, keyword):
+        with self.db() as db:
+            rows = db.exec_driver_sql(
+                """
+                SELECT c.id AS categoryId,c.name AS categoryName,r.id AS reportId,r.name,r.description,
+                       r.published_version AS publishedVersion
+                FROM reports r JOIN report_categories c ON c.id=r.category_id
+                WHERE r.scope=%s AND r.published_version IS NOT NULL
+                  AND (LOCATE(LOWER(%s),LOWER(r.name))>0 OR LOCATE(LOWER(%s),LOWER(r.description))>0)
+                ORDER BY c.name,c.id,r.name,r.id
+            """,
+                (policy.fingerprint(), keyword, keyword),
+            ).mappings()
+            groups = {}
+            for row in rows:
+                card = dict(row)
+                category_id, category_name = card.pop("categoryId"), card.pop("categoryName")
+                group = groups.setdefault(
+                    category_id, dict(categoryId=category_id, categoryName=category_name, reports=[])
+                )
+                group["reports"].append(card)
+            return list(groups.values())
+
+    def report_versions(self, report_id, policy):
+        with self.db() as db:
+            report = self.report_record(db, report_id, policy)
             versions = db.exec_driver_sql(
                 "SELECT version FROM versions WHERE report_id=%s ORDER BY version DESC", (report_id,)
             ).scalars()
             return [dict(version=version, active=version == report["active_version"]) for version in versions]
 
-    def activate_version(self, report_id, owner, policy, version):
+    def activate_version(self, report_id, policy, version):
         with self.db(True) as db:
-            report = self.report_record(db, report_id, owner, policy)
+            report = self.report_record(db, report_id, policy)
             if version != report["active_version"]:
                 if not db.exec_driver_sql(
                     "SELECT 1 FROM versions WHERE report_id=%s AND version=%s", (report_id, version)
@@ -456,10 +764,10 @@ class Store:
                     "UPDATE reports SET active_version=%s,updated=%s WHERE id=%s", (version, time.time(), report_id)
                 )
 
-    def move_report(self, report_id, owner, policy, category_id):
+    def move_report(self, report_id, policy, category_id):
         with self.db(True) as db:
-            report = self.report_record(db, report_id, owner, policy)
-            self.category(db, owner, category_id)
+            report = self.report_record(db, report_id, policy)
+            self.category(db, category_id)
             if category_id != report["category_id"]:
                 db.exec_driver_sql(
                     "UPDATE reports SET category_id=%s,updated=%s WHERE id=%s", (category_id, time.time(), report_id)
@@ -467,7 +775,7 @@ class Store:
 
     def report_snapshot(self, report_id, owner, policy, *, version=None, with_conversation=False):
         with self.db() as db:
-            report = self.report_record(db, report_id, owner, policy)
+            report = self.report_record(db, report_id, policy)
             version = self.version_record(db, report_id, report["active_version"] if version is None else version)
             snapshot = dict(report) | dict(version)
             if with_conversation and version["version"] == report["active_version"]:
@@ -484,11 +792,6 @@ class Store:
                 snapshot["unpublishedMessages"] = [json.loads(message) for message in messages]
         return snapshot
 
-    def report(self, report_id, owner, policy, *, version=None):
-        result = self.report_snapshot(report_id, owner, policy, version=version)
-        result["html"] = self.read_report(result["html_path"])
-        return result
-
     def version_record(self, db, report_id, version_number):
         version = (
             db.exec_driver_sql("SELECT * FROM versions WHERE report_id=%s AND version=%s", (report_id, version_number))
@@ -504,12 +807,12 @@ class Store:
             "SELECT COALESCE(MAX(version),0)+1 FROM versions WHERE report_id=%s", (report_id,)
         ).scalar_one()
 
-    def completed_report_tasks(self, report_id, owner, policy, version):
+    def completed_report_tasks(self, report_id, policy, version):
         with self.db() as db:
             rows = db.exec_driver_sql(
-                """SELECT id,version,kind,payload FROM tasks WHERE report_id=%s AND owner=%s AND scope=%s
+                """SELECT id,version,kind,payload FROM tasks WHERE report_id=%s AND scope=%s
                     AND version<=%s AND status='completed'""",
-                (report_id, owner, policy.fingerprint(), version),
+                (report_id, policy.fingerprint(), version),
             ).mappings()
             return {row["version"]: row for row in rows}
 
@@ -525,6 +828,9 @@ class Store:
         )
 
     def submit(self, owner, policy, kind, payload, idem):
+        if kind not in {"generate", "revision"}:
+            raise Failure("仅生成和修订可以提交报表任务")
+
         def request_hash(session):
             return hashlib.sha256(dumps([kind, payload, session]).encode()).hexdigest()
 
@@ -545,33 +851,14 @@ class Store:
             task_id = uid()
             now = time.time()
             if kind == "generate":
-                self.category(db, owner, payload["categoryId"])
+                self.category(db, payload["categoryId"])
                 session = session_id = task_id
             else:
-                report = self.report_record(db, payload["reportId"], owner, policy)
+                report = self.report_record(db, payload["reportId"], policy)
                 if report["active_version"] != payload["baseVersion"]:
                     raise Failure("报表已更新，请基于最新版本重试", 409)
                 session = "report-" + report["id"]
                 session_id = self.report_session_id(db, report["id"], payload["baseVersion"])
-                if kind == "refresh":
-                    base = self.version_record(db, report["id"], payload["baseVersion"])
-                    refresh_parameters(json.loads(base["definition"]), payload,
-                                       datetime.fromtimestamp(now, self.settings.time_zone), policy.table_families)
-                    old = (
-                        db.exec_driver_sql(
-                            "SELECT id FROM tasks WHERE owner=%s AND scope=%s AND kind='refresh' "
-                            "AND payload IN (%s,%s) AND status IN ('queued','running')",
-                            (owner, policy.fingerprint(), dumps(payload), dumps(dict(payload, sessionId=session_id))),
-                        )
-                        .mappings()
-                        .first()
-                    )
-                    if old:
-                        db.exec_driver_sql(
-                            "INSERT INTO request_keys(owner,idem,request_hash,scope,task_id) VALUES(%s,%s,%s,%s,%s)",
-                            (owner, idem, request_hash(session), policy.fingerprint(), old["id"]),
-                        )
-                        return old["id"]
             count = db.exec_driver_sql(
                 "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','running','waiting_input')"
             ).scalar_one()
@@ -605,11 +892,47 @@ class Store:
             self.event(db, task_id, "queued", **extra)
             return task_id
 
-    def task(self, task_id, owner, policy):
+    def active_report_tasks(self, owner, policy):
+        with self.db() as db:
+            rows = (
+                db.exec_driver_sql(
+                    """SELECT t.id, t.kind, t.status, t.created, t.payload, r.category_id
+                FROM tasks t
+                LEFT JOIN reports r ON r.id=JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.reportId'))
+                    AND r.scope=t.scope
+                WHERE t.owner=%s AND t.scope=%s AND t.kind IN ('generate','revision')
+                    AND t.status IN ('queued','running','waiting_input')
+                ORDER BY t.created DESC, t.id DESC""",
+                    (owner, policy.fingerprint()),
+                )
+                .mappings()
+                .all()
+            )
+        result = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            result.append(
+                {
+                    "taskId": row["id"],
+                    "kind": row["kind"],
+                    "status": row["status"],
+                    "createdAt": row["created"],
+                    "instruction": payload.get("instruction", ""),
+                    "reportId": payload.get("reportId"),
+                    "baseVersion": payload.get("baseVersion"),
+                    "categoryId": row["category_id"] or payload.get("categoryId"),
+                }
+            )
+        return result
+
+    def task(self, task_id, owner, policy, event_version=1):
+        public = event_version == 2
         with self.db() as db:
             row = (
                 db.exec_driver_sql(
-                    "SELECT * FROM tasks WHERE id=%s AND owner=%s AND scope=%s", (task_id, owner, policy.fingerprint())
+                    "SELECT t.*, (SELECT MAX(seq) FROM events WHERE task_id=t.id) AS cursor_seq "
+                    "FROM tasks t WHERE id=%s AND owner=%s AND scope=%s",
+                    (task_id, owner, policy.fingerprint()),
                 )
                 .mappings()
                 .first()
@@ -626,33 +949,66 @@ class Store:
                 )
             events = (
                 db.exec_driver_sql(
-                    "SELECT seq,body FROM events WHERE task_id=%s ORDER BY seq DESC LIMIT 20", (task_id,)
+                    "SELECT seq,body FROM events WHERE task_id=%s AND seq<=%s AND "
+                    + (PUBLIC_EVENTS + " ORDER BY seq" if public else LEGACY_EVENTS + " ORDER BY seq DESC LIMIT 20"),
+                    (task_id, row["cursor_seq"] or 0),
                 )
                 .mappings()
                 .all()
             )
-        history = [task_event(event) for event in reversed(events)]
+        activities, messages = {}, {}
+        if public:
+            history = []
+            for entry in events:
+                item = public_event(entry, session_id)
+                if item["type"] == "activity.updated":
+                    activities[item["activity"]["activityId"]] = item["activity"]
+                elif item["type"] == "message.upserted":
+                    messages[item["item"]["id"]] = item["item"]
+                else:
+                    history.append(item)
+                    if message := item.get("conversationMessage"):
+                        messages[message["id"]] = message
+        else:
+            history = [task_event(event) for event in reversed(events)]
         latest = history[-1] if history else {}
-        return dict(
+        snapshot = dict(
             taskId=row["id"],
             sessionId=session_id,
             status=row["status"],
-            phase=row["phase"],
+            phase=latest.get("phase", row["phase"]),
             serverTime=time.time(),
             createdAt=row["created"],
             cancelRequested=bool(row["cancel"]),
             eventId=latest.get("eventId", 0),
-            history=history,
+            history=history[-20:],
             message=latest.get("message", MESSAGES[row["phase"]]),
             detail=latest.get("detail", DETAILS.get(row["phase"], "本次任务没有完成，已有报表版本仍可查看。")),
             phaseStartedAt=latest.get("phaseStartedAt", row["updated"]),
-            **{key: latest[key] for key in ("queueReason", "returnedRows", "truncated", "assistantMessage",
-                                            "conversationMessage") if key in latest},
+            **{
+                key: latest[key]
+                for key in ("queueReason", "returnedRows", "truncated", "assistantMessage", "conversationMessage")
+                if key in latest
+            },
             reportId=row["report_id"],
             version=row["version"],
             clarification=(latest.get("clarification") if row["status"] == "waiting_input" else None)
             or CLARIFICATIONS.get(row["clarification"]),
         )
+        usage = json.loads(row["budget_usage"] or "{}")
+        if metrics := usage.get("modelMetrics"):
+            snapshot["modelMetrics"] = metrics
+        if public:
+            snapshot.update(
+                schemaVersion=2,
+                eventId=events[-1]["seq"] if events else 0,
+                baseReportId=payload.get("reportId"),
+                activities=list(activities.values()),
+                messages=list(messages.values()),
+            )
+            if "result" in latest:
+                snapshot["result"] = latest["result"]
+        return snapshot
 
     def maintain(self, db):
         now = time.time()

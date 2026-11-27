@@ -4,27 +4,33 @@ from contextlib import aclosing
 
 from agentscope.credential import OpenAICredential
 from agentscope.model import OpenAIChatModel
-from agentscope.tool import ToolChoice
 from openai import BadRequestError
 
 from ..config import Failure
 from ..diagnostics import operation
 
 
-def create_model(runtime):
+def create_model(runtime, budget_scope="parent"):
     settings = runtime.settings
     key = settings.model_api_key.get_secret_value()
     if not settings.model_name or not (key or settings.model_base_url):
         raise Failure("模型服务尚未配置", 503)
+    output_tokens = settings.output_tokens
+    if budget_scope.startswith(("display-", "review-")):
+        output_tokens = max(output_tokens, 4096)
     return BudgetedModel(
         runtime=runtime,
+        budget_scope=budget_scope,
         # The SDK requires a nonempty key even when the configured server has no authentication.
         credential=OpenAICredential(api_key=key or "not-required", base_url=settings.model_base_url),
         model=settings.model_name,
         stream=True,
         max_retries=0,
         context_size=settings.model_context_tokens,
-        parameters=BudgetedModel.Parameters(max_tokens=settings.output_tokens, parallel_tool_calls=False),
+        parameters=BudgetedModel.Parameters(
+            max_tokens=output_tokens,
+            parallel_tool_calls=budget_scope.startswith("plan-"),
+        ),
         client_kwargs={"max_retries": 0, "timeout": 60},
     )
 
@@ -32,10 +38,13 @@ def create_model(runtime):
 class BudgetedModel(OpenAIChatModel):
     """Count provider attempts, including AgentScope's structured compression calls."""
 
-    def __init__(self, runtime, **kwargs):
+    def __init__(self, runtime, budget_scope="parent", **kwargs):
         self.runtime = runtime
+        self.budget_scope = budget_scope
         self.fast_query_attempted = False
         self.consecutive_corrections = 0
+        self.output_limit_hit = False
+        self.missing_tool_call = False
         super().__init__(**kwargs)
 
     async def count_tokens(self, messages, tools=None):
@@ -59,26 +68,78 @@ class BudgetedModel(OpenAIChatModel):
         return "medium" if runtime.multiple_datasets else "none"
 
     async def _call_api(self, model_name, messages, tools=None, **kwargs):
-        number = self.runtime.consume("model")
-        self.runtime.model_progress()
+        number = self.runtime.consume("model", self.budget_scope)
+        self.runtime.model_progress(budget_scope=self.budget_scope)
         # Report turns advance by querying, publishing or asking the user through a tool.
         tool_names = {t["function"]["name"] for t in tools or []}
+        tool_choice = kwargs.get("tool_choice")
+        forced_tool = tool_choice is not None and getattr(tool_choice, "mode", None) not in (None, "auto")
+        report_runtime = hasattr(self.runtime, "report_tools")
+        if self.budget_scope == "parent" and report_runtime and not forced_tool:
+            tools = self.runtime.report_tools(tools or [])
+            tool_names = {t["function"]["name"] for t in tools}
         results = messages[-1].get_content_blocks("tool_result") if messages else []
         last = results[-1] if results else None
-        if "publish_query_report" in tool_names:
-            tools = self.runtime.report_tools(tools)
-            if self.runtime.settings.adaptive_reasoning:
+        if self.budget_scope.startswith("display-") and self.runtime.settings.adaptive_reasoning:
+            # Keep schema/SQL exploration deep, then reserve the final turn for concise structured output.
+            finished_exploring = last and last.name in {
+                "explore_sql_batch",
+                "trial_report_sql",
+                "inspect_dataset",
+                "GenerateStructuredOutput",
+            }
+            kwargs.setdefault("reasoning_effort", "none" if finished_exploring else "high")
+        elif self.budget_scope.startswith("plan-") and self.runtime.settings.adaptive_reasoning:
+            kwargs.setdefault("reasoning_effort", "low")
+        elif self.budget_scope.startswith("review-") and self.runtime.settings.adaptive_reasoning:
+            kwargs.setdefault("reasoning_effort", "none" if last else "low")
+        elif "read_table_details" in tool_names and self.runtime.settings.adaptive_reasoning:
+            kwargs.setdefault("reasoning_effort", "low")
+        if self.budget_scope == "parent" and report_runtime:
+            limit = self.runtime.settings.model_calls
+            finishing = (
+                getattr(self.runtime, "exploration_goal", "")
+                and self.runtime.probes
+                and (
+                    (self.runtime.display_reason and not self.runtime.original)
+                    or number >= max(2, limit - min(8, max(1, limit // 3)))
+                    or self.runtime.settings.tool_calls - self.runtime.tool_usage <= 2
+                )
+            )
+            retry_layout = (
+                self.runtime.exploration_goal
+                and self.runtime.probes
+                and self.output_limit_hit
+                and (self.missing_tool_call or last and last.state == "error")
+            )
+            if finishing and self.runtime.settings.adaptive_reasoning:
+                kwargs["reasoning_effort"] = "none" if self.runtime.display_reason or retry_layout else "low"
+            elif (
+                self.runtime.settings.adaptive_reasoning
+                and self.runtime.exploration_goal
+                and self.runtime.probes
+                and (retry_layout or last and last.name == "publish_report")
+            ):
+                # A clipped tool call needs room for its JSON in the next response.
+                kwargs["reasoning_effort"] = "none"
+            elif self.runtime.settings.adaptive_reasoning:
                 kwargs.setdefault("reasoning_effort", self._report_effort(last))
-            elif (self.runtime.settings.fast_single_query and not self.fast_query_attempted
-                    and self.runtime.task["kind"] == "generate" and self.runtime.discovered
-                    and not self.runtime.multiple_datasets and not self.runtime.datasets):
+            elif (
+                self.runtime.settings.fast_single_query
+                and not self.fast_query_attempted
+                and self.runtime.task["kind"] == "generate"
+                and self.runtime.discovered
+                and not self.runtime.multiple_datasets
+                and not self.runtime.datasets
+            ):
                 # Once the schema is known, try the single-query turn without extended reasoning.
                 # A correction on the next turn uses the provider's normal reasoning settings.
                 kwargs.setdefault("reasoning_effort", "none")
                 self.fast_query_attempted = True
-        if kwargs.get("tool_choice") is None and any(t["function"]["name"] == "request_clarification" for t in tools or []):
-            kwargs["tool_choice"] = ToolChoice(mode="required")
         started = time.monotonic()
+        report_metrics = getattr(self.runtime, "model_metrics", None)
+        if report_metrics:
+            report_metrics(call=number, state="waiting", startedAt=time.time(), updatedAt=time.time())
         fields = dict(call=number, model=model_name, reasoningEffort=kwargs.get("reasoning_effort", "default"))
         if last:
             fields.update(lastTool=last.name if last.name in tool_names else "unknown", lastToolState=last.state)
@@ -86,27 +147,92 @@ class BudgetedModel(OpenAIChatModel):
             try:
                 response = await super()._call_api(model_name, messages, tools, **kwargs)
             except BadRequestError as error:
+                if report_metrics:
+                    report_metrics(call=number, state="failed", updatedAt=time.time())
                 if error.code == "context_length_exceeded":
                     raise Failure("完整会话超过模型上下文容量", 409, phase="context_limit") from None
                 raise
+            except BaseException:
+                if report_metrics:
+                    report_metrics(call=number, state="failed", updatedAt=time.time())
+                raise
             if not self.stream:
+                self.missing_tool_call = not any(block.type == "tool_call" for block in response.content)
                 if response.usage:
                     info.update(inputTokens=response.usage.input_tokens, outputTokens=response.usage.output_tokens)
+                    self.output_limit_hit = response.usage.output_tokens >= self.runtime.settings.output_tokens
+                    if report_metrics:
+                        elapsed = max(time.monotonic() - started, 0.001)
+                        report_metrics(
+                            call=number,
+                            state="completed",
+                            inputTokens=response.usage.input_tokens,
+                            outputTokens=response.usage.output_tokens,
+                            tokensPerSecond=round(response.usage.output_tokens / elapsed, 1),
+                            elapsedSeconds=round(elapsed, 3),
+                            updatedAt=time.time(),
+                        )
+                elif report_metrics:
+                    report_metrics(call=number, state="completed", updatedAt=time.time())
                 return response
             info["state"] = "已建立响应流"
 
         async def read_stream():
             with operation("模型响应流", call=number) as info:
                 tool_ids = set()
-                async with aclosing(response):
-                    async for chunk in response:
-                        if "firstChunkMs" not in info:
-                            info["firstChunkMs"] = round((time.monotonic() - started) * 1000)
-                            self.runtime.model_progress("model_stream")
-                        if chunk.usage:
-                            info.update(inputTokens=chunk.usage.input_tokens, outputTokens=chunk.usage.output_tokens)
-                        tool_ids.update(block.id for block in chunk.content if block.type == "tool_call")
-                        yield chunk
+                first_chunk_at = None
+                latest_usage = None
+                try:
+                    async with aclosing(response):
+                        async for chunk in response:
+                            if "firstChunkMs" not in info:
+                                first_chunk_at = time.monotonic()
+                                info["firstChunkMs"] = round((first_chunk_at - started) * 1000)
+                                self.runtime.model_progress("model_stream", self.budget_scope)
+                                if report_metrics:
+                                    report_metrics(
+                                        call=number,
+                                        state="streaming",
+                                        firstChunkMs=info["firstChunkMs"],
+                                        updatedAt=time.time(),
+                                    )
+                            if chunk.usage:
+                                latest_usage = chunk.usage
+                                info.update(
+                                    inputTokens=chunk.usage.input_tokens, outputTokens=chunk.usage.output_tokens
+                                )
+                                self.output_limit_hit = chunk.usage.output_tokens >= self.runtime.settings.output_tokens
+                                if report_metrics:
+                                    elapsed = max(time.monotonic() - (first_chunk_at or started), 0.001)
+                                    report_metrics(
+                                        call=number,
+                                        state="streaming",
+                                        inputTokens=chunk.usage.input_tokens,
+                                        outputTokens=chunk.usage.output_tokens,
+                                        tokensPerSecond=round(chunk.usage.output_tokens / elapsed, 1),
+                                        elapsedSeconds=round(elapsed, 3),
+                                        **({"firstChunkMs": info["firstChunkMs"]} if "firstChunkMs" in info else {}),
+                                        updatedAt=time.time(),
+                                    )
+                            tool_ids.update(block.id for block in chunk.content if block.type == "tool_call")
+                            yield chunk
+                except BaseException:
+                    if report_metrics:
+                        report_metrics(call=number, state="failed", updatedAt=time.time())
+                    raise
                 info["toolCalls"] = len(tool_ids)
+                self.missing_tool_call = not tool_ids
+                if report_metrics:
+                    metrics = dict(call=number, state="completed", updatedAt=time.time())
+                    if latest_usage:
+                        elapsed = max(time.monotonic() - (first_chunk_at or started), 0.001)
+                        metrics.update(
+                            inputTokens=latest_usage.input_tokens,
+                            outputTokens=latest_usage.output_tokens,
+                            tokensPerSecond=round(latest_usage.output_tokens / elapsed, 1),
+                            elapsedSeconds=round(elapsed, 3),
+                            **({"firstChunkMs": info["firstChunkMs"]} if "firstChunkMs" in info else {}),
+                        )
+                    report_metrics(**metrics)
 
         return read_stream()
