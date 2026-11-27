@@ -209,7 +209,15 @@ def test_rejected_query_never_reports_execution_or_opens_connection(caplog, sql,
 
 
 @pytest.mark.parametrize("interrupt_reading", [False, True])
-def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(interrupt_reading):
+@pytest.mark.parametrize(
+    "plan_lines",
+    [
+        ['{"query_block":{"cost_info":{"query_cost":"1"}}}'],
+        ["{", '  "ID":0,', '  "OPERATOR":"TABLE FULL SCAN",', '  "EST.TIME(us)":3', "}"],
+    ],
+    ids=["mysql", "oceanbase"],
+)
+def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(interrupt_reading, plan_lines):
     trace = []
 
     class Result:
@@ -244,7 +252,7 @@ def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(in
         def execute(self, sql, parameters):
             if str(sql).startswith("EXPLAIN"):
                 trace.append("explain")
-                return SimpleNamespace(scalar_one=lambda: '{"query_block":{"cost_info":{"query_cost":"1"}}}')
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: plan_lines))
             trace.append("execute")
             return Result()
 

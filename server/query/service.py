@@ -238,9 +238,13 @@ class QueryService:
                 try:
                     # EXPLAIN does not execute the query; LIMIT alone cannot bound scans.
                     progress("plan")
-                    plan = conn.execute(text("EXPLAIN FORMAT=JSON " + checked), parameters).scalar_one()
-                    estimate = json.loads(plan).get("query_block", {}).get("cost_info", {}).get("query_cost")
+                    lines = conn.execute(text("EXPLAIN FORMAT=JSON " + checked), parameters).scalars().all()
+                    plan = json.loads("\n".join(lines))
+                    estimate = plan.get("query_block", {}).get("cost_info", {}).get("query_cost")
                     if estimate is not None and float(estimate) > 100000:
+                        raise Failure("查询成本过高，请缩小范围")
+                    estimated_us = plan.get("EST.TIME(us)")
+                    if estimated_us is not None and float(estimated_us) > self.settings.query_seconds * 1_000_000:
                         raise Failure("查询成本过高，请缩小范围")
                     progress("query")
                     result = conn.execution_options(stream_results=True).execute(
