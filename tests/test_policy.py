@@ -1,7 +1,7 @@
 import pytest
 
 from server.config import Failure
-from server.query.policy import validate
+from server.query.policy import QueryDefinitionError, validate
 
 TABLES = {"a": {"orders": ["id", "customer_id", "amount", "created_at"]}, "b": {"customers": ["id", "name"]}}
 
@@ -60,6 +60,20 @@ def test_denied(sql):
 def test_denied_function_names_the_function():
     with pytest.raises(Failure, match="查询使用了未经批准的函数（SLEEP）") as error:
         validate("SELECT SLEEP(1) AS result FROM a.orders", {}, TABLES)
+    assert error.value.code == 403
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()",
+        "SELECT column_name FROM information_schema.columns",
+        "WITH names AS (SELECT schema_name FROM INFORMATION_SCHEMA.schemata) SELECT * FROM names",
+    ],
+)
+def test_schema_discovery_sql_returns_metadata_tool_guidance(sql):
+    with pytest.raises(QueryDefinitionError, match="discover_metadata.*read_table_details") as error:
+        validate(sql, {}, TABLES)
     assert error.value.code == 403
 
 

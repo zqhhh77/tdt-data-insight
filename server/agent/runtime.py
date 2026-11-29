@@ -301,8 +301,7 @@ class Runtime:
         try:
             return await asyncio.shield(pending)
         except asyncio.CancelledError:
-            self.cancelled.set()
-            # Keep the Worker slot until the bounded database operation actually returns.
+            # Batch cleanup can cancel a child; only the task owner cancels the whole report.
             try:
                 await pending
             except Exception:

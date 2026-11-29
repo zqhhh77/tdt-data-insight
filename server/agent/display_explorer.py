@@ -40,6 +40,7 @@ async def explore_display(runtime, question):
                 "你是报表多维度展示探索子助手。围绕用户要展示的业务数据，从时间、分类、区域、主体、"
                 "状态、数值分布和交叉维度中选择有信息量且互补的展示。可以读取表结构、并行试查 SQL、"
                 "分页检查已验证数据集，并返回实际 datasetId、候选 blocks、字段展示名称和布局理由。"
+                "库表目录来自 catalog，字段和注释通过 read_table_details 获取，需要补选时继续调用该工具。"
                 "summary 只说明报表展示的指标、维度、时间范围和筛选能力，不解释数据原因，不罗列组件类型。"
                 "组件应匹配数据形态：单行汇总使用 metric，多列业务明细使用 table，时间序列使用 line 或 area，"
                 "分类分布使用 bar、horizontalBar 或 donut，数值关系才使用 scatter。核心总量查询成功时应保留指标卡；"

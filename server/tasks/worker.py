@@ -41,6 +41,13 @@ async def execute(settings, store, query, reports, task, model=None, shutdown=No
                     and shutdown.is_set()
                 )
             if stop:
+                logger.info(
+                    "taskId=%s Worker 请求停止 status=%s cancel=%s shutdown=%s",
+                    task["id"],
+                    row["status"],
+                    row["cancel"],
+                    shutdown is not None and shutdown.is_set(),
+                )
                 cancelled.set()
                 pending.cancel()
                 try:

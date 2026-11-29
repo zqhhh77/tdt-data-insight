@@ -5,10 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from pymysql.connections import Connection as PyMySQLConnection
+from pymysql.connections import MySQLResult
+from pymysql.cursors import SSCursor
 from sqlalchemy.exc import OperationalError, StatementError
 
 from server.agent.runtime import Runtime
-from server.config import Failure, Settings
+from server.config import Failure, Policy, Settings
 from server.query.service import QueryService
 from server.tasks.store import Store, public_event
 
@@ -208,7 +211,38 @@ def test_rejected_query_never_reports_execution_or_opens_connection(caplog, sql,
     assert sql not in caplog.text and sql.split()[-1] not in caplog.text
 
 
-@pytest.mark.parametrize("interrupt_reading", [False, True])
+@pytest.mark.parametrize(
+    "state",
+    [
+        None,
+        {"status": "failed", "cancel": 0, "lease": 101, "worker": "worker-1"},
+        {"status": "running", "cancel": 1, "lease": 101, "worker": "worker-1"},
+        {"status": "running", "cancel": 0, "lease": 99, "worker": "worker-1"},
+    ],
+    ids=["missing", "finished", "cancelled", "lease_expired"],
+)
+def test_task_guard_logs_state_and_lease_before_rejecting(state, monkeypatch, caplog):
+    monkeypatch.setattr("server.tasks.store.time.time", lambda: 100)
+    db = Mock()
+    db.exec_driver_sql.return_value.mappings.return_value.first.return_value = state
+    store = object.__new__(Store)
+    with pytest.raises(Failure, match="任务已停止"):
+        store.guard(db, "task-1")
+    assert f"taskId=task-1 任务状态检查未通过 state={state} checkedAt=100" in caplog.text
+
+
+def test_cancelled_query_reports_signal_before_opening_connection(caplog):
+    cancelled = threading.Event()
+    cancelled.set()
+    query = object.__new__(QueryService)
+    with pytest.raises(Failure, match="查询已取消"):
+        query.execute(
+            "SELECT id FROM a.orders", {}, Policy(policy_version="1", tables={"a": {"orders": ["id"]}}), cancelled
+        )
+    assert "查询收到取消信号 phase=validate" in caplog.text
+
+
+@pytest.mark.parametrize("interrupt_reading", ["none", "progress", "cancelled", "timeout"])
 @pytest.mark.parametrize(
     "plan_lines",
     [
@@ -217,11 +251,21 @@ def test_rejected_query_never_reports_execution_or_opens_connection(caplog, sql,
     ],
     ids=["mysql", "oceanbase"],
 )
-def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(interrupt_reading, plan_lines):
+def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(
+    interrupt_reading, plan_lines, monkeypatch, caplog
+):
     trace = []
+    driver = PyMySQLConnection(defer_connect=True)
+    cancelled = threading.Event()
+    clock = [0.0]
+    monkeypatch.setattr("server.query.service.time.monotonic", lambda: clock[0])
 
     class Result:
-        cursor = SimpleNamespace(description=[("id", 3)])
+        def __init__(self):
+            self.cursor = SSCursor(driver)
+            self.cursor.description = [("id", 3)]
+            driver._result = self.cursor._result = MySQLResult(driver)
+            driver._result.unbuffered_active = True
 
         def keys(self):
             return ["id"]
@@ -229,8 +273,10 @@ def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(in
         def __iter__(self):
             trace.append("row_received")
             yield (7,)
+            driver._result.unbuffered_active = False
 
         def close(self):
+            self.cursor.close()
             trace.append("closed")
 
     class Connection:
@@ -244,6 +290,7 @@ def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(in
             trace.append("rollback")
 
         def invalidate(self):
+            driver.close()
             trace.append("invalidated")
 
         def execution_options(self, **kwargs):
@@ -263,8 +310,13 @@ def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(in
 
     def progress(phase):
         trace.append(phase)
-        if interrupt_reading and phase == "reading":
-            raise Failure("任务已停止", 409)
+        if phase == "reading":
+            if interrupt_reading == "progress":
+                raise Failure("任务已停止", 409)
+            if interrupt_reading == "cancelled":
+                cancelled.set()
+            if interrupt_reading == "timeout":
+                clock[0] = 16
 
     query = object.__new__(QueryService)
     query.settings = Settings(_env_file=None)
@@ -273,14 +325,21 @@ def test_query_progress_follows_real_boundaries_and_closes_interrupted_result(in
         "SELECT id FROM a.orders",
         {},
         SimpleNamespace(tables={"a": {"orders": ["id"]}}),
-        threading.Event(),
+        cancelled,
         progress,
     )
-    if interrupt_reading:
-        with pytest.raises(Failure):
+    if interrupt_reading != "none":
+        with pytest.raises(Failure) as error:
             query.execute(*args)
         assert trace[-3:] == ["invalidated", "closed", "rollback"]
-        assert "row_received" not in trace
+        if interrupt_reading == "progress":
+            assert "row_received" not in trace
+        elif interrupt_reading == "cancelled":
+            assert error.value.message == "查询已取消"
+            assert "查询收到取消信号 phase=reading" in caplog.text
+        else:
+            assert error.value.message == "查询执行超时"
+            assert "查询超时 elapsedMs=16000 limitSeconds=15" in caplog.text
     else:
         result = query.execute(*args)
         assert result["returnedRows"] == 1 and result["rows"] == [{"id": 7}]

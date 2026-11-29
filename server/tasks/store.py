@@ -521,7 +521,10 @@ class Store:
 
     def guard(self, db, task_id):
         task = db.exec_driver_sql("SELECT * FROM tasks WHERE id=%s", (task_id,)).mappings().first()
-        if not task or task["status"] != "running" or task["cancel"] or task["lease"] < time.time():
+        now = time.time()
+        if not task or task["status"] != "running" or task["cancel"] or task["lease"] < now:
+            state = {key: task.get(key) for key in ("status", "cancel", "lease", "worker")} if task else None
+            logger.warning("taskId=%s 任务状态检查未通过 state=%s checkedAt=%s", task_id, state, now)
             raise Failure("任务已停止", 409)
         policy = self.settings.policy()
         if policy.fingerprint() != task["scope"]:

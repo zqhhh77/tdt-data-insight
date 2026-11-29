@@ -227,7 +227,8 @@ class QueryService:
             )
             raise
         if cancelled.is_set():
-            raise Failure("任务已停止", 409)
+            logger.warning("taskId=%s queryRef=%s 查询收到取消信号 phase=validate", task_id.get(), query_ref)
+            raise Failure("查询已取消", 409)
         started = time.monotonic()
         try:
             with self.engine.connect() as conn:
@@ -269,15 +270,28 @@ class QueryService:
                         FIELD_TYPE.TIME: "time",
                     }
                     types = {item[0]: (numeric | temporal).get(item[1], "string") for item in result.cursor.description}
-                    if len(set(columns)) != len(columns) or any(not IDENTIFIER.fullmatch(name) for name in columns):
-                        raise Failure("查询结果字段名称不合法或重复")
                     rows, size, truncated = [], 0, False
                     exhausted = False
                     try:
+                        if len(set(columns)) != len(columns) or any(not IDENTIFIER.fullmatch(name) for name in columns):
+                            raise Failure("查询结果字段名称不合法或重复")
                         progress("reading")
                         for row in result:
-                            if cancelled.is_set() or time.monotonic() - started > self.settings.query_seconds:
-                                raise Failure("查询已停止或超时", 409)
+                            if cancelled.is_set():
+                                logger.warning(
+                                    "taskId=%s queryRef=%s 查询收到取消信号 phase=reading", task_id.get(), query_ref
+                                )
+                                raise Failure("查询已取消", 409)
+                            elapsed = time.monotonic() - started
+                            if elapsed > self.settings.query_seconds:
+                                logger.warning(
+                                    "taskId=%s queryRef=%s 查询超时 elapsedMs=%.0f limitSeconds=%s",
+                                    task_id.get(),
+                                    query_ref,
+                                    elapsed * 1000,
+                                    self.settings.query_seconds,
+                                )
+                                raise Failure("查询执行超时", 409)
                             values = [cell(value) for value in row]
                             size += len(dumps(values).encode())
                             if len(rows) >= self.settings.max_rows or size > self.settings.max_bytes:
@@ -288,8 +302,13 @@ class QueryService:
                             exhausted = True
                     finally:
                         if not exhausted:
-                            # Closing a live PyMySQL streaming cursor drains it; abort the socket first.
+                            stream = result.cursor._result if result.cursor is not None else None
                             conn.invalidate()
+                            if stream is not None:
+                                # The socket is closed, so PyMySQL must skip draining pending results.
+                                stream.unbuffered_active = False
+                                stream.has_next = False
+                                stream.connection = None
                         result.close()
                 finally:
                     conn.rollback()

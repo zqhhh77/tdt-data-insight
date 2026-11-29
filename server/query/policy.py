@@ -216,6 +216,11 @@ def validate(sql: str, parameters: dict, tables: dict, *, native_functions=None)
                 raise QueryDefinitionError(f"查询暂不支持此语法（{type(node).__name__}），请改写表达式", 403)
         if any(node.args.get("recursive") for node in tree.find_all(exp.With)):
             raise Failure("暂不允许递归查询")
+        if any(
+            source.db.lower() == "information_schema" and source.name not in tables.get(source.db, {})
+            for source in tree.find_all(exp.Table)
+        ):
+            raise QueryDefinitionError("读取表结构请调用 discover_metadata，子 Agent 使用 read_table_details。", 403)
         for function in tree.find_all(exp.Func):
             if isinstance(function, (exp.And, exp.Or)):
                 continue

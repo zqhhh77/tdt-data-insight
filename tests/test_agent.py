@@ -19,6 +19,7 @@ from server.agent.planner import plan_report
 from server.agent.runtime import PresentationReview, ReviewIssue, Runtime, build_agent, skill_context
 from server.agent.session import conversation_checkpoint, restore_conversation
 from server.config import Failure, Policy, Settings
+from server.tasks import worker
 
 
 class ScriptedModel(BudgetedModel):
@@ -467,6 +468,99 @@ async def test_batch_fatal_error_waits_for_sibling_cleanup():
     with pytest.raises(Failure, match="任务已停止"):
         await runtime.explore_sql_batch([dict(purpose=name, sql=name) for name in "ab"])
     assert stopped.is_set()
+
+
+async def test_child_batch_cleanup_does_not_cancel_parent_queries():
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "batch"}, Event())
+    runtime.authorized_tables = {}
+    entered = asyncio.Event()
+    release, finished = Event(), Event()
+    loop = asyncio.get_running_loop()
+    slow_task = None
+
+    def query():
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(3)
+            if runtime.cancelled.is_set():
+                raise Failure("任务已停止", 409)
+            return {"datasetId": "next", "returnedRows": 1, "truncated": False}
+        finally:
+            finished.set()
+
+    async def trial(sql, filters, purpose, activity_id):
+        nonlocal slow_task
+        if sql == "failed":
+            await entered.wait()
+            raise Failure("子查询不可用", 503)
+        slow_task = asyncio.current_task()
+        return await runtime.blocking(query)
+
+    runtime._trial_report_sql = trial
+    batch = asyncio.create_task(runtime.explore_sql_batch([{"sql": "failed"}, {"sql": "slow"}]))
+
+    async def wait_for_cleanup():
+        await entered.wait()
+        while not slow_task.cancelling():
+            await asyncio.sleep(0)
+
+    try:
+        await asyncio.wait_for(wait_for_cleanup(), 2)
+        assert not batch.done()
+        assert not finished.is_set()
+    finally:
+        release.set()
+    with pytest.raises(Failure, match="子查询不可用"):
+        await batch
+    assert finished.is_set()
+    assert not runtime.cancelled.is_set()
+    result = await runtime.explore_sql_batch([{"sql": "next"}])
+    assert result["results"][0]["datasetId"] == "next"
+    runtime.store.finish.assert_not_called()
+
+
+@pytest.mark.parametrize("stop_source", ["user", "shutdown"])
+async def test_worker_cancels_whole_task_and_waits_for_query_cleanup(stop_source, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="server.report")
+    observed = asyncio.Event()
+    release, finished, shutdown = Event(), Event(), Event()
+    loop = asyncio.get_running_loop()
+    if stop_source == "shutdown":
+        shutdown.set()
+    store, db = Mock(), Mock()
+    store.db.side_effect = lambda *args: nullcontext(db)
+    db.exec_driver_sql.return_value.mappings.return_value.first.return_value = {
+        "status": "running",
+        "cancel": stop_source == "user",
+    }
+
+    async def run(runtime):
+        def query():
+            try:
+                assert runtime.cancelled.wait(3)
+                loop.call_soon_threadsafe(observed.set)
+                assert release.wait(3)
+            finally:
+                finished.set()
+
+        await runtime.blocking(query)
+
+    monkeypatch.setattr(Runtime, "run", run)
+    pending = asyncio.create_task(
+        worker.execute(
+            Settings(_env_file=None), store, None, None, {"id": "stop", "kind": "generate"}, shutdown=shutdown
+        )
+    )
+    try:
+        await asyncio.wait_for(observed.wait(), 2)
+        assert not pending.done()
+        assert not finished.is_set()
+    finally:
+        release.set()
+    await asyncio.wait_for(pending, 2)
+    assert finished.is_set()
+    store.finish.assert_called_once_with("stop", "cancelled" if stop_source == "user" else "worker_lost")
+    assert "Worker 请求停止" in caplog.text
 
 
 async def test_filter_revision_batch_validates_shared_trials_and_returns_replacements():
