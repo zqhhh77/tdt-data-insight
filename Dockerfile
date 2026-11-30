@@ -9,7 +9,6 @@ COPY server ./server
 COPY report-templates ./report-templates
 COPY skills ./skills
 COPY migrations ./migrations
-RUN mkdir -p var/reports && useradd --create-home app && chown -R app:app /app
-USER app
+RUN mkdir -p var/reports
 EXPOSE 8000
 CMD ["uv", "run", "--locked", "--no-dev", "uvicorn", "server.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
