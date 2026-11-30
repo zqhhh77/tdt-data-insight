@@ -14,7 +14,6 @@ async def test_catalog_select_by_meaning_expand_and_join_without_relation():
     tables = {"filings": ["recordtime", "ship_name"], "ships": ["name", "kind"]}
     tables.update({f"unrelated_{i}": ["id"] for i in range(100)})
     policy = Policy(
-        policy_version="1",
         tables={"port": tables},
         table_metadata={
             "port.filings": {
@@ -49,7 +48,6 @@ async def test_catalog_select_by_meaning_expand_and_join_without_relation():
 async def test_generate_resumes_preserves_edits_and_only_sends_authorized_fields(tmp_path, monkeypatch):
     path = tmp_path / "policy.json"
     raw = {
-        "policy_version": "1",
         "model_data_allowed": True,
         "tables": {"db": {"reports": ["id", "recordtime"]}},
         "table_families": {"db": {"track": ["x"]}},
@@ -85,7 +83,6 @@ async def test_generate_resumes_preserves_edits_and_only_sends_authorized_fields
         "columns": {"recordtime": "报备时间", "id": "编号"},
         "relations": [],
     }
-    assert settings.policy().fingerprint() == Policy.model_validate(raw).fingerprint()
     draft = AsyncMock(return_value={"description": "轨迹", "columns": {"x": "经度"}})
     assert await metadata_draft.generate(settings, query=query, draft=draft) == 1
     assert await metadata_draft.generate(settings, query=query, draft=draft) == 0
@@ -94,7 +91,7 @@ async def test_generate_resumes_preserves_edits_and_only_sends_authorized_fields
 
 async def test_generate_keeps_concurrent_business_edit(tmp_path, monkeypatch):
     path = tmp_path / "policy.json"
-    raw = {"policy_version": "1", "model_data_allowed": True, "tables": {"db": {"a": ["id"]}}}
+    raw = {"model_data_allowed": True, "tables": {"db": {"a": ["id"]}}}
     path.write_text(json.dumps(raw), encoding="utf-8")
     settings = Settings(_env_file=None, policy_path=path)
     query = Mock()

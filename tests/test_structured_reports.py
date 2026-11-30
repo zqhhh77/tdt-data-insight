@@ -1,13 +1,14 @@
 import json
 import sqlite3
 import threading
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
 from agentscope.state import AgentState, Task
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 
 from server.agent.runtime import Runtime
 from server.api.app import create_app
@@ -21,6 +22,39 @@ from server.security.auth import authenticate
 from server.tasks.store import Store, uid
 
 
+@pytest.mark.parametrize("errno", [4012, 6002])
+def test_publication_surfaces_commit_error_without_recovering_or_retrying(errno, monkeypatch):
+    store, db = Mock(), Mock()
+    store.settings = Settings(_env_file=None)
+    store.guard.return_value = (
+        {"kind": "generate", "owner": "u", "payload": '{"categoryId":"c"}'},
+        Policy(),
+    )
+    store.next_version.return_value = 1
+    store.dataset_scripts.side_effect = lambda value: value
+    error = OperationalError(None, None, RuntimeError(errno, "Transaction failed"))
+
+    @contextmanager
+    def connection(write=False, *, scheduler=False):
+        yield db
+        if write or scheduler:
+            raise error
+
+    store.db.side_effect = connection
+    monkeypatch.setattr("server.reports.service.refresh_options", lambda *_: {})
+    monkeypatch.setattr("server.reports.service.public_snapshot", lambda *_: {})
+    reports = ReportService(store)
+    with pytest.raises(OperationalError) as raised:
+        reports.publish("task", {"columns": {}}, [])
+
+    assert raised.value is error
+    store.engine.dispose.assert_not_called()
+    assert store.db.call_count == 2
+    writes = [call for call in db.exec_driver_sql.call_args_list if call.args[0].startswith("INSERT INTO versions")]
+    assert len(writes) == 1
+    assert not any("JOIN versions" in call.args[0] for call in db.exec_driver_sql.call_args_list)
+
+
 def test_sql_parameter_errors_identify_missing_and_unused_names():
     with pytest.raises(Failure, match="缺少绑定值的参数：expected；传入但 SQL 未使用的参数：extra"):
         validate("SELECT port FROM main.visits WHERE port = :expected", {"extra": None}, {"main": {"visits": ["port"]}})
@@ -31,7 +65,7 @@ async def test_revision_time_window_from_trial_through_next_day_refresh(mode):
     now = datetime(2026, 11, 21, 12, tzinfo=timezone.utc)
     settings = Settings(_env_file=None, time_zone="UTC")
     rolling = {"kind": "rolling", "unit": "day", "count": 7}
-    policy = Policy(policy_version="test", tables={"main": {"visits": ["ts", "region"]}})
+    policy = Policy(tables={"main": {"visits": ["ts", "region"]}})
     dates = {
         k: dict(type="date", label=k, required=True, default=d) for k, d in (("lo", "2026-11-01"), ("hi", "2026-11-08"))
     }
@@ -48,9 +82,9 @@ async def test_revision_time_window_from_trial_through_next_day_refresh(mode):
     other = dict(original, datasetId="other")
     store, db, query = Mock(), Mock(), Mock()
     store.settings = settings
-    store.db.side_effect = lambda *args: nullcontext(db)
+    store.db.side_effect = lambda *args, **kwargs: nullcontext(db)
     store.guard.return_value = (
-        dict(kind="revision", owner="u", scope="s", payload='{"reportId":"r","baseVersion":1}'),
+        dict(kind="revision", owner="u", payload='{"reportId":"r","baseVersion":1}'),
         policy,
     )
     store.next_version.return_value = 2
@@ -172,16 +206,23 @@ def test_monthly_relation_covers_half_open_range_and_revalidates_columns():
         compile_sql(sql.replace("SELECT v.ts", "SELECT v.private_oct"), "2026-12-01")
 
 
+def test_prepare_sql_normalizes_only_exact_authorized_quoted_table_names():
+    tables = {"main": {"visits": ["ts"]}}
+    statement, binds = prepare_sql("SELECT ts FROM `main.visits`", {"timeBounds": []}, {}, tables, {})
+    assert "`main`.`visits`" in statement and binds == {}
+    with pytest.raises(Failure, match="查询对象不在授权范围内"):
+        prepare_sql("SELECT ts FROM `other.visits`", {"timeBounds": []}, {}, tables, {})
+
+
 async def test_two_sql_dropdown_sources_publish_search_and_refresh_independently(tmp_path, monkeypatch):
     settings = Settings(_env_file=None, report_dir=tmp_path)
-    policy = Policy(policy_version="test", tables={"main": {"visits": ["port", "kind"]}}, download=True)
+    policy = Policy(tables={"main": {"visits": ["port", "kind"]}}, download=True)
     store = Store.__new__(Store)
     store.settings = settings
     db = Mock()
-    store.db = lambda *args: nullcontext(db)
-    store.guard = Mock(
-        return_value=({"kind": "generate", "owner": "u", "scope": "s", "payload": '{"categoryId":"c"}'}, policy)
-    )
+    db.exec_driver_sql.return_value.scalar_one.return_value = 100
+    store.db = lambda *args, **kwargs: nullcontext(db)
+    store.guard = Mock(return_value=({"kind": "generate", "owner": "u", "payload": '{"categoryId":"c"}'}, policy))
     store.progress, store.event, store.next_version = Mock(), Mock(), Mock(return_value=1)
     calls = []
     business = tmp_path / "business.db"
@@ -244,7 +285,6 @@ async def test_two_sql_dropdown_sources_publish_search_and_refresh_independently
     store.submit = Mock(side_effect=AssertionError("筛选不应提交任务"))
     app = create_app(settings, store)
     app.dependency_overrides[authenticate] = lambda: ("u", policy)
-    monkeypatch.setattr("server.api.app.rate_limit", lambda *args, **kwargs: None)
     with TestClient(app) as client:
         app.state.choice_query = query
         url = f"/api/reports/{published['reportId']}"
@@ -279,10 +319,10 @@ async def test_two_sql_dropdown_sources_publish_search_and_refresh_independently
 
 
 async def test_exploration_selects_high_effort_and_keeps_questions_with_data():
-    policy = Policy(policy_version="test", tables={"main": {"visits": ["port"]}})
+    policy = Policy(tables={"main": {"visits": ["port"]}})
     store, query, reports = Mock(), Mock(), Mock()
     reports.publish.return_value = {"reportId": "r"}
-    store.db.side_effect = lambda *args: nullcontext(Mock())
+    store.db.side_effect = lambda *args, **kwargs: nullcontext(Mock())
     store.guard.return_value = ({}, policy)
     query.metadata.return_value = {"tables": {"main": {"visits": {"port": "string"}}}}
     runtime = Runtime(Settings(_env_file=None), store, query, reports, {"id": "t", "created": 0}, threading.Event())

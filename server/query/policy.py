@@ -9,6 +9,20 @@ from sqlglot.optimizer.scope import traverse_scope
 from ..config import Failure
 
 IDENTIFIER = re.compile(r"^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff]{0,63}$")
+
+
+def sql_error_message(error):
+    details = getattr(error, "errors", [])
+    if details:
+        item = details[0]
+        context = "".join(str(item.get(key) or "") for key in ("start_context", "highlight", "end_context"))
+        return (
+            f"SQL 语法错误，第 {item.get('line')} 行、第 {item.get('col')} 列："
+            f"{item.get('description')}；附近片段：{context[:240]}。请修正该位置后重试。"
+        )
+    return f"SQL 解析失败：{str(error)[:300]}。请按 MySQL 语法修正。"
+
+
 FUNCTIONS = {
     "TS_OR_DS_TO_TIMESTAMP",
     "TS_OR_DS_TO_DATE",  # SQLGlot's expression for MySQL DATE(column).
@@ -79,14 +93,14 @@ MYSQL_ANALYTIC_FUNCTIONS = set(
     """
 ABS ACOS ADDDATE ADDTIME ASCII ASIN ATAN ATAN2 AVG BIN BIT_AND BIT_COUNT BIT_LENGTH BIT_OR BIT_XOR
 CAST CEIL CEILING CHARACTER_LENGTH CHAR_LENGTH COALESCE CONCAT CONCAT_WS CONV CONVERT CONVERT_TZ COS COT
-COUNT CRC32 CUME_DIST CURDATE CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURTIME DATE DATEDIFF DATE_ADD
+COUNT CRC32 CUME_DIST CURDATE CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURTIME DATABASE DATE DATEDIFF DATE_ADD
 DATE_FORMAT DATE_SUB DAY DAYNAME DAYOFMONTH DAYOFWEEK DAYOFYEAR DEGREES DENSE_RANK ELT EXP EXPORT_SET
 EXTRACT FIELD FIND_IN_SET FIRST_VALUE FLOOR FORMAT FROM_BASE64 FROM_DAYS FROM_UNIXTIME GET_FORMAT
 GREATEST GROUP_CONCAT HEX HOUR IF IFNULL INSTR ISNULL JSON_ARRAYAGG JSON_OBJECTAGG LAG LAST_DAY LAST_VALUE
 LCASE LEAD LEAST LEFT LENGTH LN LOCALTIME LOCALTIMESTAMP LOCATE LOG LOG10 LOG2 LOWER LPAD LTRIM MAKEDATE
 MAKETIME MAKE_SET MAX MICROSECOND MID MIN MINUTE MOD MONTH MONTHNAME NOW NTH_VALUE NTILE NULLIF OCT
 OCTET_LENGTH ORD PERCENT_RANK PERIOD_ADD PERIOD_DIFF PI POSITION POW POWER QUARTER QUOTE RADIANS RAND
-RANK REGEXP_INSTR REGEXP_LIKE REGEXP_REPLACE REGEXP_SUBSTR REVERSE RIGHT ROUND ROW_NUMBER RPAD RTRIM
+RANK REGEXP_INSTR REGEXP_LIKE REGEXP_REPLACE REGEXP_SUBSTR REPEAT REVERSE RIGHT ROUND ROW_NUMBER RPAD RTRIM SCHEMA
 SECOND SEC_TO_TIME SIGN SIN SOUNDEX SPACE SQRT STD STDDEV STDDEV_POP STDDEV_SAMP STRCMP STR_TO_DATE
 SUBDATE SUBSTR SUBSTRING SUBSTRING_INDEX SUBTIME SUM SYSDATE TAN TIMEDIFF TIMESTAMPADD TIMESTAMPDIFF
 TIME_FORMAT TIME_TO_SEC TO_BASE64 TO_DAYS TO_SECONDS TRIM TRUNCATE UCASE UNHEX UNIX_TIMESTAMP UPPER
@@ -232,10 +246,16 @@ def validate(sql: str, parameters: dict, tables: dict, *, native_functions=None)
             if (
                 name in BLOCKED_FUNCTIONS
                 or native in BLOCKED_FUNCTIONS
-                or (name not in FUNCTIONS and native not in catalog)
+                or (name not in FUNCTIONS and name not in catalog and native not in catalog)
             ):
-                function_name = name if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name) else "未知"
-                raise QueryDefinitionError(f"查询使用了未经批准的函数（{function_name}）", 403)
+                function_name = native or name
+                if "start" in function.meta and "end" in function.meta:
+                    function_name = sql[function.meta["start"] : function.meta["end"] + 1].upper()
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", function_name):
+                    function_name = "未知"
+                raise QueryDefinitionError(
+                    f"查询使用了未经批准的函数（{function_name}），请按元数据中的 allowedFunctions 改写。", 403
+                )
         sources = []
         for scope in traverse_scope(tree):
             for source in scope.sources.values():
@@ -253,8 +273,10 @@ def validate(sql: str, parameters: dict, tables: dict, *, native_functions=None)
             qualified = qualify(
                 tree, dialect="mysql", schema=schema, validate_qualify_columns=True, quote_identifiers=True
             )
-        except sqlglot.errors.SqlglotError:
-            raise QueryDefinitionError("字段不在授权范围内或无法确定归属，请核对元数据中的列名和表别名", 403) from None
+        except sqlglot.errors.SqlglotError as error:
+            raise QueryDefinitionError(
+                f"字段不在授权范围内或无法确定归属：{str(error)[:240]}。请核对元数据中的列名和表别名", 403
+            ) from None
         for column in qualified.find_all(exp.Column):
             if column.is_star:
                 raise Failure("字段授权校验失败", 403)
@@ -280,5 +302,7 @@ def validate(sql: str, parameters: dict, tables: dict, *, native_functions=None)
         return qualified.sql(dialect="mysql")
     except Failure:
         raise
-    except (sqlglot.errors.SqlglotError, ValueError, TypeError):
+    except sqlglot.errors.SqlglotError as error:
+        raise Failure(sql_error_message(error)) from None
+    except (ValueError, TypeError):
         raise Failure("查询语法或字段校验失败") from None

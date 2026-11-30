@@ -1,5 +1,3 @@
-import hashlib
-import json
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -14,7 +12,6 @@ from server.query.service import QueryService
 
 def policy(**overrides):
     values = dict(
-        policy_version="1",
         table_families={"tracking": {"track_list": ["id", "recorded_at"]}},
     )
     return Policy(**(values | overrides))
@@ -31,11 +28,20 @@ class MetadataEngine:
         engine = self
 
         class Connection:
+            autocommit = False
+
+            def execution_options(self, **options):
+                assert options == {"isolation_level": "AUTOCOMMIT"}
+                self.autocommit = True
+                return self
+
             def exec_driver_sql(self, statement, parameters):
+                assert self.autocommit
                 assert statement == "HELP %s"
                 return SimpleNamespace(all=lambda: [(parameters[0], "LOAD_FILE", "N"), (parameters[0], "ABS", "N")])
 
             def execute(self, statement, parameters):
+                assert self.autocommit
                 sql = str(statement)
                 engine.calls.append((sql, parameters))
                 rows = engine.rows if "prefix" in parameters else engine.exact_rows
@@ -134,10 +140,24 @@ def test_star_rule_also_discovers_all_fields_for_exact_tables():
         ([("track_list202409", "id", "bigint")], "月分表字段与授权配置不一致"),
     ],
 )
-def test_family_fails_closed_when_missing_or_schema_drifted(rows, message):
+def test_family_fails_closed_when_missing_or_schema_drifted(rows, message, caplog):
     with pytest.raises(Failure) as error:
         service(rows).authorized_tables(policy(), threading.Event())
     assert error.value.code == 503 and message in error.value.message
+    assert "tracking.track_list" in caplog.text and "访问权限" in caplog.text
+    if rows:
+        assert "recorded_at" in caplog.text
+
+
+@pytest.mark.parametrize("columns", ["*", ["id", "name"]])
+def test_missing_table_metadata_logs_the_configured_table(columns, caplog):
+    query = service([])
+    with pytest.raises(Failure, match="授权元数据不可用"):
+        query.authorized_tables(policy(tables={"business": {"orders": columns}}, table_families={}))
+    assert "table=business.orders visibleColumns=0" in caplog.text
+    assert "访问权限" in caplog.text
+    if columns != "*":
+        assert "missingColumns=['id', 'name']" in caplog.text
 
 
 def test_exact_table_rule_overrides_family_columns_for_same_table():
@@ -158,6 +178,42 @@ def test_exact_table_rule_overrides_family_columns_for_same_table():
     assert "LOAD_FILE" not in query.native_functions
 
 
+def test_current_policy_filters_cached_tables_without_hiding_saved_objects():
+    cached = {
+        "tracking": {
+            "orders": {"id": "int", "secret": "varchar"},
+            "track202601": {"id": "int", "secret": "varchar"},
+            "track202613": {"id": "int"},
+            "removed": {"id": "int"},
+        }
+    }
+    configured = Policy(
+        tables={"tracking": {"orders": ["id"]}},
+        table_families={"tracking": {"track": ["id"]}},
+    )
+    assert QueryService.current_authorized_tables(cached, configured) == {
+        "tracking": {"orders": {"id": "int"}, "track202601": {"id": "int"}}
+    }
+
+
+def test_model_function_catalog_contains_mysql_names_accepted_by_validator():
+    query = service([], [("orders", "id", "int")])
+    configured = policy(tables={"a": {"orders": ["id"]}}, table_families={})
+    metadata = query.metadata(configured)
+    assert {"DATABASE", "SCHEMA", "SPACE", "REPEAT", "DATE_FORMAT"} <= set(metadata["allowedFunctions"])
+    assert not {"TIME_TO_STR", "TS_OR_DS_TO_TIMESTAMP", "DATE_DIFF", "LOAD_FILE"} & set(metadata["allowedFunctions"])
+    for expression in ("SPACE(3)", "DATABASE()", "SCHEMA()"):
+        checked = validate(
+            f"SELECT {expression} AS value FROM a.orders",
+            {},
+            metadata["tables"],
+            native_functions=query.native_functions,
+        )
+        assert validate(checked, {}, metadata["tables"], native_functions=query.native_functions)
+    fallback = query.model_metadata({"tables": metadata["tables"]}, configured)
+    assert fallback["allowedFunctions"] == metadata["allowedFunctions"]
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -173,21 +229,6 @@ def test_family_configuration_rejects_ambiguous_or_invalid_identifiers(kwargs):
         policy(**kwargs)
 
 
-def test_empty_family_configuration_keeps_existing_policy_fingerprint():
-    configured = Policy(
-        policy_version="1",
-        tables={"a": {"orders": ["id"]}},
-    )
-    previous = {
-        "policy_version": "1",
-        "tables": {"a": {"orders": ["id"]}},
-        "download": False,
-        "model_data_allowed": False,
-        "context": "",
-    }
-    assert configured.fingerprint() == hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()
-
-
 def test_policy_rejects_removed_tenant_field():
     with pytest.raises(ValidationError):
-        Policy(policy_version="1", tenant="removed")
+        Policy(tenant="removed")

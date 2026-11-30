@@ -15,16 +15,25 @@ from agentscope.middleware import MiddlewareBase
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
-from pydantic import Field, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError, model_validator
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlglot import exp, parse_one
+from sqlglot.errors import SqlglotError
 
 from ..config import QUERY_CONCURRENCY, ROOT, Failure
 from ..contracts import Block, ReportFilter, Strict, TimeRange
 from ..diagnostics import logger, operation
-from ..query.policy import QueryDefinitionError
+from ..query.policy import MYSQL_ANALYTIC_FUNCTIONS, QueryDefinitionError
 from ..query.service import QueryService
-from ..reports.refresh import query_filters, refresh_parameters, report_datasets, validate_choice_columns
+from ..reports.refresh import (
+    query_filters,
+    refresh_options,
+    refresh_parameters,
+    report_datasets,
+    validate_choice_columns,
+)
 from ..reports.scripts import sample_trials, script_definition
-from ..reports.service import column_labels, refresh_summary, validate_summary
+from ..reports.service import column_labels, refresh_summary, validate_blocks, validate_summary
 from ..reports.sql import execute_sql
 from ..tasks.store import dumps, query_activity, uid, work_activity
 from .display_explorer import explore_display
@@ -45,6 +54,7 @@ class Probe(Strict):
 
 class BatchProbe(Probe):
     baseDatasetId: str | None = None
+    resultUse: Literal["report", "diagnostic"] = "report"
 
 
 class ValidationProbe(Probe):
@@ -61,22 +71,24 @@ class ValidationFinding(Strict):
 
 class ReviewIssue(Strict):
     severity: Literal["high", "medium", "low"]
-    message: str = Field(min_length=1, max_length=500)
+    message: str = Field(min_length=1)
     block: int | None = Field(default=None, ge=1)
+    target: Literal["query", "presentation"] = "presentation"
+    datasetId: str | None = None
 
 
 class PresentationReview(Strict):
     approved: bool
-    rationale: str = Field(min_length=1, max_length=800)
-    issues: list[ReviewIssue] = Field(default_factory=list, max_length=8)
+    rationale: str = Field(min_length=1)
+    issues: list[ReviewIssue] = Field(default_factory=list)
     correctedSummary: str | None = None
-    correctedBlocks: list[Block] | None = None
+    blockUpdates: dict[BlockNumber, Block | None] = Field(default_factory=dict)
+    addedBlocks: list[Block] = Field(default_factory=list)
     correctedColumnLabels: dict[str, str] | None = None
 
 
 CHILD_LIMITS = {
     "default": {"model": 3, "tool": 6},
-    "display": {"model": 6, "tool": 12},
     "plan": {"model": 5, "tool": 8},
 }
 
@@ -132,6 +144,8 @@ def build_agent(settings, model, tools, *, state=None):
             compression_prompt=(
                 "生成简短交接摘要以继续本次报表任务。保留用户要求、筛选口径、已确认的时间范围和待办。"
                 "对成功查询仅记录实际 datasetId、需要展示的字段和已核实的关键数值；脚本已保存，无需重抄代码或工具轨迹。"
+                "保留最近失败的 SQL、实际参数、具体错误、预期与实际字段差异和未解决的审阅问题，"
+                "以及候选方案中仍需修正的组件序号与 datasetId，不要把错误缩写成执行失败。"
                 "直接使用中文，每项只写一次。当前时间为 {current_time}。"
             ),
             summary_schema={
@@ -166,10 +180,11 @@ class Runtime:
         self.display_plan = None
         self.display_child_running = False
         self.display_fallback_active = False
-        self.display_fallback_batches = 0
         self.probes = {}
         self.failed_activities = {}
         self.tool_needs_correction = False
+        self.tool_corrections = {}
+        self.child_tool_failures = {}
         self.tool_usage = 0
         self.model_usage = 0
         self.original = None
@@ -181,6 +196,7 @@ class Runtime:
         self.agent_activities = {}
         self.active_tool_activities = {}
         self.plan_activities = {}
+        self.pending_report = None
 
     def guard(self):
         with self.store.db() as db:
@@ -261,21 +277,25 @@ class Runtime:
             self.store.progress(self.task_id, phase)
 
     def consume(self, kind, budget_scope="parent"):
-        with self.store.db(True) as db:
+        with self.store.db() as db:
             task, _ = self.store.guard(db, self.task_id)
             budget_usage = json.loads(task["budget_usage"] or "{}")
+            patch = {}
             if "parent" not in budget_usage:
                 parent = {name: budget_usage.pop(name, 0) for name in ("model", "tool")}
                 budget_usage["parent"] = parent
+                patch["parent"] = parent
             children = budget_usage.setdefault("children", {})
             account = budget_usage["parent"] if budget_scope == "parent" else children.setdefault(budget_scope, {})
-            account[kind] = account.get(kind, 0) + 1
-            limit = (
-                (self.settings.model_calls if kind == "model" else self.settings.tool_calls)
-                if budget_scope == "parent"
-                else CHILD_LIMITS.get(budget_scope.split("-", 1)[0], CHILD_LIMITS["default"])[kind]
-            )
-            if account[kind] > limit:
+            number = account.get(kind, 0) + 1
+            scope = budget_scope.split("-", 1)[0]
+            if budget_scope == "parent" or scope in {"display", "review"}:
+                limit = self.settings.model_calls if kind == "model" else self.settings.tool_calls
+                if scope in {"display", "review"} and kind == "model":
+                    limit += 1  # AgentScope 可能需要最后一次调用生成结构化结果。
+            else:
+                limit = CHILD_LIMITS.get(scope, CHILD_LIMITS["default"])[kind]
+            if number > limit:
                 logger.warning(
                     "taskId=%s 调用次数已达上限 scope=%s kind=%s limit=%s",
                     self.task_id,
@@ -285,16 +305,28 @@ class Runtime:
                 )
                 phase = "model_limit" if kind == "model" else "tool_limit"
                 raise Failure("已达到当前 Agent 调用次数上限", 409, phase=phase)
-            db.exec_driver_sql("UPDATE tasks SET budget_usage=%s WHERE id=%s", (dumps(budget_usage), self.task_id))
             if budget_scope == "parent":
-                if kind == "tool":
-                    self.tool_usage = account[kind]
-                else:
-                    self.model_usage = account[kind]
-            return account[kind]
+                patch.setdefault("parent", {})[kind] = number
+            else:
+                patch["children"] = {budget_scope: {kind: number}}
+            db.exec_driver_sql(
+                "UPDATE tasks SET budget_usage=JSON_MERGE_PATCH(COALESCE(budget_usage,JSON_OBJECT()),%s) "
+                "WHERE id=%s AND status='running'",
+                (dumps(patch), self.task_id),
+            )
+        if budget_scope == "parent":
+            if kind == "tool":
+                self.tool_usage = number
+            else:
+                self.model_usage = number
+        return number
 
     def create_child_model(self, budget_scope):
         return create_model(self, budget_scope)
+
+    @property
+    def allowed_functions(self):
+        return (self.metadata_result or {}).get("allowedFunctions", sorted(MYSQL_ANALYTIC_FUNCTIONS))
 
     async def blocking(self, fn, *args):
         pending = asyncio.create_task(asyncio.to_thread(fn, *args))
@@ -329,6 +361,9 @@ class Runtime:
                         and "reportId" not in result
                         or any("message" in item for item in result.get("results", []))
                     )
+                    self.tool_corrections[budget_scope] = needs_correction
+                    if needs_correction and budget_scope in self.child_tool_failures:
+                        self.child_tool_failures[budget_scope].append(result)
                     if budget_scope == "parent":
                         self.tool_needs_correction = needs_correction
                     if needs_correction:
@@ -393,16 +428,12 @@ class Runtime:
             allowed = {"request_clarification", "publish_report" if self.datasets else "publish_query_report"}
             if self.original:
                 allowed.add("revise_filter_controls")
-        elif self.display_plan:
-            allowed = {"publish_report", "request_clarification"}
         elif display_task_active and not self.original and not self.display_attempted and not self.datasets:
             allowed = {"explore_display", "request_clarification"}
         elif self.display_fallback_active:
-            allowed = {"request_clarification"}
+            allowed = {"explore_sql_batch", "request_clarification"}
             if self.datasets:
                 allowed.add("publish_report")
-            if len(self.datasets) < 4 and self.display_fallback_batches < 2:
-                allowed.add("explore_sql_batch")
         offered = []
         for tool in tools:
             fn = tool["function"]
@@ -468,6 +499,7 @@ class Runtime:
             return {
                 "catalog": policy.catalog(),
                 "context": policy.context,
+                "allowedFunctions": self.allowed_functions,
                 "nextStep": "按业务含义选表，传 tables 展开所需表或月表族的字段。",
             }
         result = await self.load_authorized_metadata()
@@ -542,7 +574,7 @@ class Runtime:
         else:
             self.display_fallback_active = True
             result["nextStep"] = (
-                "展示探索未形成完整方案。最多再用 explore_sql_batch 集中补查两批；四个数据集齐备后直接发布。"
+                "展示探索未形成完整方案。可根据失败信息继续补查必要维度；已有正式数据集时也可直接发布。"
             )
             return result
         await set_task_state(self.conversation, "display_exploration", "completed")
@@ -556,32 +588,12 @@ class Runtime:
         )
         if "reportId" in published:
             return published
-        if published.get("review"):
-            return await self.publish_report(
-                plan["datasets"][0]["datasetId"],
-                plan["blocks"],
-                plan.get("summary"),
-                plan.get("columnLabels"),
-                displayReason=plan.get("layoutRationale", ""),
-                skipReview=True,
-            )
-        logger.warning(
-            "taskId=%s 展示探索方案发布失败，改用已验证数据生成降级布局 message=%s",
-            self.task_id,
-            published.get("message", "未知错误"),
+        self.tool_needs_correction = True
+        return (
+            plan
+            | published
+            | {"nextStep": "保留已验证的数据和候选组件，按具体问题修正 SQL 或用 repairBlocks 局部修正展示。"}
         )
-        if fallback := self._fallback_display_plan():
-            self.display_plan = fallback
-            self.display_reason = fallback["layoutRationale"]
-            return await self.publish_report(
-                fallback["datasets"][0]["datasetId"],
-                fallback["blocks"],
-                None,
-                fallback.get("columnLabels"),
-                displayReason=fallback["layoutRationale"],
-                skipReview=True,
-            )
-        return plan | published | {"nextStep": "按返回的校验或审阅问题修正候选 blocks 后调用 publish_report。"}
 
     def _fallback_display_plan(self):
         candidates = [(key, self.datasets[key], probe) for key, probe in self.probes.items() if key in self.datasets]
@@ -599,23 +611,24 @@ class Runtime:
             numeric = [name for name, kind in columns.items() if kind in numeric_types]
             dimensions = [name for name in columns if name not in numeric]
             detail = len(columns) >= 6 or any(word in purpose for word in ("明细", "列表", "清单"))
-            if detail and data.get("returnedRows") != 1:
+            if data.get("returnedRows") == 1:
+                if len(columns) == 1 and numeric:
+                    metric_blocks.append(
+                        dict(
+                            kind="metric",
+                            datasetId=key,
+                            title=purpose,
+                            y=numeric[0],
+                            width="quarter",
+                        )
+                    )
+                else:
+                    detail_blocks.append(
+                        dict(kind="table", datasetId=key, title=purpose, columns=list(columns)[:10], width="full")
+                    )
+            elif detail:
                 detail_blocks.append(
                     dict(kind="table", datasetId=key, title=purpose, columns=list(columns)[:10], width="full")
-                )
-            elif data.get("returnedRows") == 1 and numeric:
-                preferred = next(
-                    (name for name in numeric if re.search(r"(^|_)(total|count|cnt)(_|$)|总量|数量", name, re.I)),
-                    numeric[0],
-                )
-                metric_blocks.append(
-                    dict(
-                        kind="metric",
-                        datasetId=key,
-                        title=purpose,
-                        y=preferred,
-                        width="quarter",
-                    )
                 )
             elif numeric and dimensions:
                 temporal = next((name for name in dimensions if columns[name] in {"date", "datetime"}), None)
@@ -644,22 +657,13 @@ class Runtime:
                 detail_blocks.append(
                     dict(kind="table", datasetId=key, title=purpose, columns=list(columns)[:8], width="full")
                 )
-        metrics = metric_blocks[:3]
-        detail = detail_blocks[:1]
-        visuals = visual_blocks[: 8 - len(metrics) - len(detail)]
-        blocks = metrics + visuals + detail
+        blocks = metric_blocks + visual_blocks + detail_blocks
         if not blocks:
             return None
         selected = list(dict.fromkeys(block["datasetId"] for block in blocks))
         datasets = [{"datasetId": key, "purpose": purposes[key]} for key in selected]
-        subjects = []
-        for key in selected:
-            purpose = purposes[key]
-            if any(word in purpose for word in ("样例", "格式", "取值范围", "确认")):
-                continue
-            if purpose not in subjects:
-                subjects.append(purpose)
-        summary = "本报表展示" + "、".join(subjects[:5] or [purposes[selected[0]]])
+        subjects = list(dict.fromkeys(purposes[key] for key in selected))
+        summary = "本报表展示" + "、".join(subjects[:5])
         if len(subjects) > 5:
             summary += "等内容"
         return {
@@ -671,10 +675,14 @@ class Runtime:
             "omittedDimensions": [],
         }
 
+    def dataset_id(self, value):
+        return {f"Q{i}": key for i, key in enumerate(self.probes, 1)}.get(value, value)
+
     async def inspect_dataset(self, datasetId: str, offset: int = 0, limit: int = 50) -> dict:
         """分页读取当前任务已验证的数据集，用于比较维度和检查图表展示。"""
         if offset < 0 or not 1 <= limit <= 50:
             return {"message": "offset 必须大于等于0，limit 必须在1至50之间。"}
+        datasetId = self.dataset_id(datasetId)
         data = self.datasets.get(datasetId)
         if data is None:
             return {"message": "只能读取当前任务已经验证的数据集。"}
@@ -695,9 +703,12 @@ class Runtime:
         if not 1 <= len(validations) <= 2:
             return {"message": "每次请提交一到两项独立验证。"}
         try:
-            validations = [ValidationProbe.model_validate(item) for item in validations]
-        except ValidationError:
-            return {"message": "每项验证需要 purpose、sql，可附 filters、trials 和时间范围。"}
+            validations = TypeAdapter(list[ValidationProbe]).validate_python(validations)
+        except ValidationError as error:
+            return {
+                "message": "每项验证需要 purpose、sql，可附 filters、trials 和时间范围。",
+                "validationErrors": json.loads(error.json(include_url=False, include_context=False)),
+            }
         if len({item.sql for item in validations}) != len(validations):
             return {"message": "并行子 Agent须验证不同 SQL；同一 SQL 的筛选样例由一次验证自动抽样。"}
         if self.authorized_tables is None:
@@ -706,6 +717,18 @@ class Runtime:
 
         async def validate(index, item):
             scope = f"validation-{uid()}"
+            failed_attempts = self.child_tool_failures[scope] = []
+
+            def failed(message, **details):
+                return {
+                    "status": "failed",
+                    "purpose": item.purpose,
+                    "message": message,
+                    "validation": item.model_dump(mode="json", exclude_none=True),
+                    "failedAttempts": failed_attempts,
+                    **details,
+                }
+
             parent = self.active_tool_activities.get("parent")
             self.start_agent(
                 "validation",
@@ -730,13 +753,31 @@ class Runtime:
                 return await self.trial_report_sql(sql, filters, trials, timeBounds, timeRange, purpose=item.purpose)
 
             model = None
+            runtime = self
+
+            class CheckedFinding(ValidationFinding):
+                @model_validator(mode="after")
+                def check_dataset(self):
+                    if self.datasetId not in runtime.datasets:
+                        raise ValueError(
+                            dumps(
+                                {
+                                    "message": "验证结果引用了不存在的数据集，请使用 validate_sql 成功返回的 datasetId。",
+                                    "invalidDatasetId": self.datasetId,
+                                    "availableDatasetIds": list(runtime.datasets),
+                                    "failedAttempts": failed_attempts,
+                                }
+                            )
+                        )
+                    return self
+
             try:
                 model = self.create_child_model(scope)
                 child = Agent(
                     name=f"FilterValidator{index + 1}",
                     system_prompt=(
                         "你是报表筛选验证子助手。只处理收到的一项独立查询。先用 validate_sql 验证候选 SQL、"
-                        "默认条件和代表性 trials；失败时可用 read_table_details 核对字段后修正一次。"
+                        "默认条件和代表性 trials；失败时依据完整错误和实际参数修正，必要时用 read_table_details 核对字段。"
                         "成功后返回实际 datasetId 和简短核实依据。不要发布报表、追加分析维度或询问用户。"
                     ),
                     model=model,
@@ -758,19 +799,20 @@ class Runtime:
                                 "validation": item.model_dump(exclude_none=True),
                                 "catalog": policy.catalog(),
                                 "context": policy.context,
+                                "allowedFunctions": self.allowed_functions,
                                 "currentFilters": dict.fromkeys(self._current_filters(), "current"),
                             }
                         ),
                     ),
-                    structured_schema=ValidationFinding,
+                    structured_schema=CheckedFinding,
                 )
                 self.guard()
                 if not reply.structured_output:
-                    return {"status": "failed", "purpose": item.purpose, "message": "验证子 Agent未返回结果。"}
+                    return failed("验证子 Agent未返回结果。")
                 finding = ValidationFinding.model_validate(reply.structured_output)
                 dataset = self.datasets.get(finding.datasetId)
                 if dataset is None:
-                    return {"status": "failed", "purpose": item.purpose, "message": "验证结果引用了不存在的数据集。"}
+                    return failed("验证结果引用了不存在的数据集。", invalidDatasetId=finding.datasetId)
                 agent_status = "succeeded"
                 return {
                     "status": "succeeded",
@@ -783,14 +825,15 @@ class Runtime:
                 }
             except Failure as error:
                 self.guard()
-                return {"status": "failed", "purpose": item.purpose, "message": error.message}
+                return failed(error.message, **error.details)
             except Exception as error:
                 self.guard()
                 logger.warning(
                     "taskId=%s 子 Agent验证失败 index=%s error=%s", self.task_id, index + 1, type(error).__name__
                 )
-                return {"status": "failed", "purpose": item.purpose, "message": "验证子 Agent执行失败。"}
+                return failed("验证子 Agent执行失败。", exceptionType=type(error).__name__)
             finally:
+                self.child_tool_failures.pop(scope, None)
                 self.finish_agent(
                     "validation",
                     agent_status,
@@ -825,13 +868,16 @@ class Runtime:
         timeBounds: list[str] | None = None,
         timeRange: TimeRange | None = None,
     ) -> dict:
-        """并行试查共用筛选的 SQL。trials 示例 [{"start_date":"2023-11-18","end_date":"2023-11-19"}]，键是参数名。固定时间范围传 timeRange="fixed"。无筛选候选查询单独用 trial_report_sql，不混入带共享参数的批次。续改可传 baseDatasetId，返回 replaceDatasets。"""
+        """并行试查共用筛选的 SQL。trials 示例 [{"start_date":"2023-11-18","end_date":"2023-11-19"}]，键是参数名。固定时间范围传 timeRange="fixed"。仅用于核对格式的项传 resultUse=diagnostic。无筛选候选查询单独用 trial_report_sql，不混入带共享参数的批次。续改可传 baseDatasetId，返回 replaceDatasets。"""
         if not probes:
             return {"message": "请提交至少一条查询。"}
         try:
-            probes = [BatchProbe.model_validate(item) for item in probes]
-        except ValidationError:
-            return {"message": "每个探查项需要 sql 文本，可附 purpose。"}
+            probes = TypeAdapter(list[BatchProbe]).validate_python(probes)
+        except ValidationError as error:
+            return {
+                "message": "每个探查项需要 sql 文本，可附 purpose。",
+                "validationErrors": json.loads(error.json(include_url=False, include_context=False)),
+            }
         replacements = [probe.baseDatasetId for probe in probes if probe.baseDatasetId]
         if replacements and (
             not self.original
@@ -839,38 +885,48 @@ class Runtime:
             or set(replacements) - report_datasets(self.original).keys()
         ):
             return {"message": "baseDatasetId 须引用基础版本中互不重复的数据集。"}
-        if self.display_fallback_active and not self.display_child_running:
-            self.display_fallback_batches += 1
-        unique = {p.sql: p for p in probes}
+
+        def probe_key(probe):
+            return probe.sql, probe.resultUse
+
+        unique = {probe_key(probe): probe for probe in probes}
         if self.authorized_tables is None:
             await self.load_authorized_metadata()
 
         batch_id = uid()
-        activities = {sql: query_activity(item.purpose, parent=batch_id) for sql, item in unique.items()}
+        activities = {key: query_activity(item.purpose, parent=batch_id) for key, item in unique.items()}
         self.store.progress(self.task_id, "explore", detail=f"本批共 {len(unique)} 项查询，各项结果将分别更新。")
         self.store.activities(self.task_id, *activities.values())
-        pending = iter(unique.values())
+        pending = iter(unique.items())
         by_sql = {}
 
         async def run_queries():
-            for item in pending:
+            for key, item in pending:
+                options = {"purpose": item.purpose}
+                if item.resultUse == "diagnostic":
+                    options["resultUse"] = "diagnostic"
                 if trials is None and timeBounds is None and timeRange is None:
-                    result = await self._run_trial(activities[item.sql], item.sql, filters or {}, purpose=item.purpose)
+                    result = await self._run_trial(
+                        activities[key],
+                        item.sql,
+                        filters or {},
+                        **options,
+                    )
                 else:
                     result = await self._run_trial(
-                        activities[item.sql],
+                        activities[key],
                         item.sql,
                         filters or {},
                         trials,
                         timeBounds,
                         timeRange,
-                        purpose=item.purpose,
+                        **options,
                     )
                 compact = {k: v for k, v in result.items() if k != "nextStep"}
                 if item.baseDatasetId:
                     compact.pop("preview", None)
                     compact.pop("previewComplete", None)
-                by_sql[item.sql] = compact
+                by_sql[key] = compact
 
         tasks = [asyncio.create_task(run_queries()) for _ in range(min(QUERY_CONCURRENCY, len(unique)))]
         try:
@@ -884,12 +940,12 @@ class Runtime:
             if result.get("datasetId") in aliases:
                 result["publishAs"] = aliases[result["datasetId"]]
         replacement_map = {
-            probe.baseDatasetId: by_sql[probe.sql]["datasetId"]
+            probe.baseDatasetId: by_sql[probe_key(probe)]["datasetId"]
             for probe in probes
-            if probe.baseDatasetId and "datasetId" in by_sql[probe.sql]
+            if probe.baseDatasetId and "datasetId" in by_sql[probe_key(probe)]
         }
         return {
-            "results": [{**by_sql[p.sql], "purpose": p.purpose} for p in probes],
+            "results": [{**by_sql[probe_key(probe)], "purpose": probe.purpose} for probe in probes],
             **({"replaceDatasets": replacement_map} if replacement_map else {}),
             "nextStep": "指定对比所需的结果齐备即可直接发布。仅在口径仍待核实或用户要求进一步探索时补查。",
         }
@@ -914,20 +970,60 @@ class Runtime:
         filterSources: dict[str, str] | None = None,
         purpose: str = "",
         retryActivityId: str = "",
+        resultUse: Literal["report", "diagnostic"] = "report",
     ) -> dict:
-        """试跑只读 SQL。filters 可复用 baseReport.currentFilters。沿用原时间边界时可省略 timeRange，改用固定日期时传 fixed。filterSources 引用候选数据集。修正同一问题时可沿用失败结果的 retryActivityId。"""
+        """试跑只读 SQL。filters 可复用 baseReport.currentFilters。沿用原时间边界时可省略 timeRange，改用固定日期时传 fixed。filterSources 引用候选数据集。仅检查格式或取值、不用于报表时传 resultUse=diagnostic。修正同一问题时可沿用失败结果的 retryActivityId。"""
         if self.authorized_tables is None:
             await self.load_authorized_metadata()
         activity = self.failed_activities.pop(retryActivityId, None) or query_activity(purpose)
         self.store.progress(self.task_id, "explore", detail=activity["title"])
-        return await self._run_trial(activity, sql, filters, trials, timeBounds, timeRange, filterSources, purpose)
+        options = {"resultUse": "diagnostic"} if resultUse == "diagnostic" else {}
+        return await self._run_trial(
+            activity,
+            sql,
+            filters,
+            trials,
+            timeBounds,
+            timeRange,
+            filterSources,
+            purpose,
+            **options,
+        )
 
     async def _run_trial(self, activity, sql, filters, *args, **kwargs):
         running = activity | {"status": "running", "startedAt": time.time()}
         self.store.activities(self.task_id, running)
-        result = await self._trial_report_sql(sql, filters, *args, **kwargs, activity_id=activity["activityId"])
+        try:
+            result = await self._trial_report_sql(sql, filters, *args, **kwargs, activity_id=activity["activityId"])
+        except Failure as error:
+            if error.code == 409 and error.phase != "query_timeout":
+                raise
+            self.guard()
+            result = {"message": error.message, "phase": error.phase, **error.details}
+        except PoolTimeout:
+            result = {"message": "数据库连接繁忙，本项未完成，可稍后重试。"}
+        except TimeoutError:
+            result = {"message": "本项查询执行超时，请缩小查询范围或稍后重试。"}
         done = running | {"finishedAt": time.time()}
         if "message" in result:
+            result.setdefault("sql", sql)
+            result.setdefault("filters", filters)
+            try:
+                references = {(table.db, table.name) for table in parse_one(sql, read="mysql").find_all(exp.Table)}
+            except SqlglotError:
+                references = set()
+            schema = {
+                f"{database}.{table}": (self.authorized_tables or {})[database][table]
+                for database, table in sorted(references)
+                if table in (self.authorized_tables or {}).get(database, {})
+            }
+            if schema:
+                result["schema"] = schema
+            result.setdefault(
+                "nextStep",
+                "对照 sql、实际参数、failures 和授权字段修正失败项，保留成功数据集。"
+                "数据库权限或服务故障需要管理员处理，不要用改写业务 SQL 掩盖。",
+            )
             logger.warning(
                 "taskId=%s activityId=%s 查询需修正 failedCase=%s reason=%s sql=%s",
                 self.task_id,
@@ -946,12 +1042,24 @@ class Runtime:
         return result
 
     async def _trial_report_sql(
-        self, sql, filters, trials=None, timeBounds=None, timeRange=None, filterSources=None, purpose="", *, activity_id
+        self,
+        sql,
+        filters,
+        trials=None,
+        timeBounds=None,
+        timeRange=None,
+        filterSources=None,
+        purpose="",
+        *,
+        activity_id,
+        resultUse="report",
     ):
         _, policy = self.guard()
         purpose = purpose.strip()[:240]
         now = datetime.fromtimestamp(self.task["created"], self.settings.time_zone)
         case = "定义"
+        values = None
+        data = None
         try:
             if not re.match(r"\s*(SELECT|WITH)\b", sql, re.I):
                 raise Failure("请直接提供单条只读 SELECT 或 WITH 查询")
@@ -970,6 +1078,7 @@ class Runtime:
             data["parameters"].update(current)
             column_labels(filters, data["filterLabels"])
             for name, source_id in (filterSources or {}).items():
+                source_id = self.dataset_id(source_id)
                 source = self.datasets.get(source_id)
                 if name not in filters or not source:
                     raise Failure("候选来源须对应本次筛选参数和可用数据集")
@@ -996,9 +1105,10 @@ class Runtime:
             dataset = self.datasets.get(saved_id)
             if dataset is not None:
                 data["columns"] = dataset["columns"]
-            candidates = [
-                resolve({"timeRange": "fixed", "filters": {"trial": default | overrides}}) for overrides in trials or []
-            ]
+            candidates = []
+            for index, overrides in enumerate(trials or []):
+                case, values = f"筛选样例{index + 1}", default | overrides
+                candidates.append(resolve({"timeRange": "fixed", "filters": {"trial": values}}))
             cases = sample_trials(default, candidates, previous, data["timeBounds"])
             logger.info(
                 "taskId=%s 筛选抽样 supplied=%s selected=%s reusedDefault=%s",
@@ -1027,26 +1137,63 @@ class Runtime:
                 *(execute_case(index, values) for index, values in enumerate(cases)),
                 return_exceptions=True,
             )
+            reference = dataset or next((result for result in outcomes if not isinstance(result, BaseException)), None)
+            failures = []
             for index, result in enumerate(outcomes):
+                case, values = f"第{index + 1}组", cases[index]
+                if not isinstance(result, BaseException) and list(result["columns"].items()) != list(
+                    reference["columns"].items()
+                ):
+                    result = Failure(
+                        "不同筛选条件下的查询结果列或类型发生变化",
+                        details={"expectedColumns": reference["columns"], "actualColumns": result["columns"]},
+                    )
                 if isinstance(result, BaseException):
-                    case = f"第{index + 1}组"
-                    raise result
+                    if (
+                        not isinstance(result, Failure)
+                        or result.code != 400
+                        and not isinstance(result, QueryDefinitionError)
+                    ):
+                        raise result
+                    failures.append(
+                        {"failedCase": case, "parameters": values, "message": result.message, **result.details}
+                    )
+            if failures:
+                case, values = failures[0]["failedCase"], failures[0]["parameters"]
+                raise Failure(failures[0]["message"], details={"failures": failures})
             if dataset is None and outcomes:
                 dataset = outcomes[0]
                 data["columns"] = dataset["columns"]
-            for index, result in enumerate(outcomes):
-                case = f"第{index + 1}组"
-                if list(result["columns"].items()) != list(dataset["columns"].items()):
-                    raise Failure("不同筛选条件下的查询结果列或类型发生变化")
         except Failure as error:
             if error.code != 400 and not isinstance(error, QueryDefinitionError):
                 raise
             self.store.progress(self.task_id, "correct")
-            return {"message": error.message, "failedCase": case}
+            return {
+                "message": error.message,
+                "failedCase": case,
+                "parameters": values,
+                "filters": data["filters"] if data else filters,
+                "timeBounds": data["timeBounds"] if data else timeBounds,
+                "timeRange": data["timeRange"] if data else timeRange,
+                **error.details,
+            }
         self.guard()
+        result = {
+            key: dataset[key]
+            for key in ("queryRef", "datasetId", "columns", "returnedRows", "truncated", "generatedAt")
+        } | {
+            "preview": dataset["rows"][:5],
+            "previewComplete": not dataset["truncated"] and dataset["returnedRows"] <= 5,
+        }
+        if resultUse == "diagnostic":
+            result.pop("datasetId")
+            return result | {
+                "resultUse": "diagnostic",
+                "nextStep": "该结果只用于核对格式或取值，请继续准备正式报表查询。",
+            }
         if saved_id is None:
             dataset["scriptPath"] = self.store.save_script(sql, sql=True)
-            with self.store.db(True) as db:
+            with self.store.db() as db:
                 self.store.guard(db, self.task_id)
                 db.exec_driver_sql(
                     "INSERT INTO datasets(id,task_id,definition) VALUES(%s,%s,%s)",
@@ -1062,13 +1209,6 @@ class Runtime:
             self.store.progress(
                 self.task_id, "check", returned_rows=dataset["returnedRows"], truncated=dataset["truncated"]
             )
-        result = {
-            key: dataset[key]
-            for key in ("queryRef", "datasetId", "columns", "returnedRows", "truncated", "generatedAt")
-        } | {
-            "preview": dataset["rows"][:5],
-            "previewComplete": not dataset["truncated"] and dataset["returnedRows"] <= 5,
-        }
         if self.exploration_goal:
             result["nextStep"] = "可按已查结果直接发布，或记录选图依据并继续探索。"
         return result
@@ -1088,18 +1228,20 @@ class Runtime:
         filterSources: dict[str, str] | None = None,
         additionalTimePresets: list[TimePreset] | None = None,
     ) -> dict:
-        """发布参数化 SQL 和有序报表组件。additionalTimePresets 只填写用户明确追加的时间快捷项。filterSources 引用独立候选 SQL 的 datasetId。多选用 IN (:名称)，月表可引用库名.表族前缀并声明 timeBounds。"""
+        """试跑一条新 SQL 并发布该查询的组件。已有 datasetId 或多个数据集时直接用 publish_report，保留组件的 datasetId。additionalTimePresets 只填写用户明确追加的时间快捷项。filterSources 引用独立候选 SQL 的 datasetId。多选用 IN (:名称)，月表可引用库名.表族前缀并声明 timeBounds。"""
         try:
-            parsed = [Block.model_validate(block) for block in blocks]
-            specs = {
-                name: spec if spec == "current" else ReportFilter.model_validate(spec).model_dump()
-                for name, spec in filters.items()
-            }
+            parsed = TypeAdapter(list[Block]).validate_python(blocks)
+            specs = TypeAdapter(dict[str, ReportFilter | Literal["current"]]).validate_python(filters)
+            specs = {name: spec if spec == "current" else spec.model_dump() for name, spec in specs.items()}
         except ValidationError as error:
-            field = ".".join(map(str, error.errors()[0]["loc"]))
-            return {"message": f"请按工具定义修正筛选项或图表的 {field} 字段。"}
+            return {
+                "message": "请按工具定义修正筛选项或图表的字段。",
+                "validationErrors": json.loads(error.json(include_url=False, include_context=False)),
+            }
         if not parsed or any(block.datasetId is not None for block in parsed):
-            return {"message": "请提交本次查询的图表或表格，blocks 省略 datasetId。"}
+            return {
+                "message": "此工具只发布一条新查询的组件。已有 datasetId 的组件请保留绑定，改用 publish_report；不要删除已验证的数据集引用或重跑查询。单条新查询需提交非空 blocks，并省略其 datasetId。"
+            }
         trial = await self.trial_report_sql(query, specs, trials, timeBounds, timeRange, filterSources)
         if "datasetId" not in trial:
             return trial
@@ -1252,14 +1394,9 @@ class Runtime:
         if self.conversation is None:
             return None
         scope = f"review-{self.task_id}"
-        read_used = False
 
         async def read_dataset(datasetId: str, offset: int = 0, limit: int = 50) -> dict:
             """分页读取当前任务已验证的数据集，用于核实最终图表和表格展示。"""
-            nonlocal read_used
-            if read_used:
-                return {"message": "本次审阅已经读取过数据集，请根据候选方案、预览和已读取数据提交最终审阅。"}
-            read_used = True
             return await self.inspect_dataset(datasetId, offset, limit)
 
         try:
@@ -1274,6 +1411,23 @@ class Runtime:
         )
         agent_status = "failed"
         try:
+            _, policy = self.guard()
+            sources = {
+                key: self.store.dataset_scripts(data, load=True) if data.get("scriptPath") else data
+                for key, data in datasets.items()
+            }
+            tables = set()
+            for data in sources.values():
+                sql = data.get("script") or data.get("sql") or ""
+                if not isinstance(sql, str) or not re.match(r"\s*(SELECT|WITH)\b", sql, re.I):
+                    continue
+                try:
+                    tables.update(
+                        f"{table.db}.{table.name}" if table.db else table.name
+                        for table in parse_one(sql, read="mysql").find_all(exp.Table)
+                    )
+                except SqlglotError:
+                    pass
             child = Agent(
                 name="ReportPresentationReviewer",
                 system_prompt=(
@@ -1282,14 +1436,26 @@ class Runtime:
                     "展示内容。需要时用 read_dataset 查看完整结果。不要分析数据形成原因，不要求因果解释，"
                     "不追加与用户目标无关的维度。只有影响正确性、完整性或明显可读性的问题使用 high 或"
                     "medium；普通样式偏好使用 low，且不应阻止发布。"
-                    "请求中已经包含每个数据集的字段、行数和五行预览。只有这些信息不足以判断时才能调用一次"
-                    "read_dataset；读取后下一次回复必须直接提交完整结构化审阅，不得继续读取其他数据集。"
+                    "请求中包含实际 SQL、字段、筛选定义、行数和五行预览，必要时用 read_dataset 核对其他结果。"
+                    "检查 SQL 的时间单位、区间边界与标签、分母和空值口径是否一致，不能把可执行当作口径正确。"
+                    "同一指标出现于分档、汇总和明细时，逐个对比实际计算表达式；只修一个数据集后，"
+                    "仍须核实其他数据集采用相同口径，尤其是近似折算与满周期计算不能混用。"
+                    "核对用户点名的业务维度，不能把相似字段改名冒充所需维度。发现 SQL 口径问题须在 issues 中"
+                    "将 target 设为 query 并填写 datasetId，说明错误表达式、修正依据和需要核实的样例，交回主助手修正查询；不能靠删除组件处理。"
+                    "用户用例如等方式列举参考维度时，授权数据确实缺少其中某个维度的依据，可以用 correctedSummary"
+                    "说明缺口并交付其余分析，不把缺失字段归成 SQL 错误或强制追问。已经如实说明的缺口不要反复要求补齐。"
+                    "改用其他已有业务维度时，图表标题、展示列名与概述都必须使用来源字段的真实含义；"
+                    "不能仅在括号中解释替代来源，却继续使用原来维度的名称。可直接用展示修正改名。"
+                    "输入框能完成用户所需筛选时就是有效控件；有候选数据不代表必须改为下拉框。"
+                    "用户没有要求的下拉框、额外筛选或布局偏好最多记为 low，不阻止发布。"
                     "必须检查单行汇总是否使用 metric、多列业务明细是否使用 table、时间序列是否使用 line 或 area，"
                     "并删除含义和数据高度重复的组件。概述和标题不得包含 SQL 字段名、英文内部别名或用于验证"
                     "字段格式的样例描述，应使用用户能理解的业务名称。"
-                    "发现 high 或 medium 问题且能用现有数据修复时，必须同时返回完整 correctedBlocks，"
-                    "可按需返回 correctedSummary 和 correctedColumnLabels。修订只能使用候选中的数据集和实际字段，"
-                    "应一次性处理全部阻断问题，不要只给修改建议。"
+                    "概述只说明展示范围和筛选能力，不写当前总数、平均值、排名等随筛选变化的统计值。"
+                    "展示问题能用现有数据修复时，用 blockUpdates 按从 1 开始的组件序号返回替换组件，"
+                    "省略未修改的组件。确需删除重复组件才将该序号设为 null，新增组件放 addedBlocks。"
+                    "可按需返回 correctedSummary 和 correctedColumnLabels。仅使用候选数据集和实际字段。"
+                    "缺少数据或统计口径错误时只返回具体 issues，不用展示修正掩盖数据问题。"
                 ),
                 model=model,
                 toolkit=Toolkit(
@@ -1299,7 +1465,7 @@ class Runtime:
                 ),
                 model_config=ModelConfig(max_retries=0),
                 injection_config=InjectionConfig(timezone=self.settings.time_zone.key),
-                react_config=ReActConfig(max_iters=2, structured_output_grace_iters=1),
+                react_config=ReActConfig(max_iters=self.settings.model_calls, structured_output_grace_iters=1),
             )
             payload = json.loads(self.task.get("payload") or "{}")
             request = payload.get("instruction") or (payload.get("answers") or [""])[-1]
@@ -1317,20 +1483,28 @@ class Runtime:
                     content=dumps(
                         {
                             "request": request,
+                            "tableMetadata": {
+                                name: policy.table_metadata[name].model_dump()
+                                for name in tables
+                                if name in policy.table_metadata
+                            },
                             "baseReport": base,
                             "candidate": {
                                 "summary": summary,
-                                "blocks": blocks,
+                                "blocks": {str(index): block for index, block in enumerate(blocks, 1)},
                                 "columnLabels": labels,
                                 "filterLayout": filter_layout,
                                 "analysis": analysis,
                             },
                             "datasets": {
                                 key: {
+                                    "sql": sources[key].get("script") or sources[key].get("sql"),
+                                    "purpose": self.probes.get(key, {}).get("question"),
                                     "columns": data["columns"],
                                     "returnedRows": data.get("returnedRows"),
                                     "truncated": data.get("truncated"),
                                     "parameters": data.get("parameters", {}),
+                                    "filters": data.get("filters", {}),
                                     "preview": data.get("rows", [])[:5],
                                 }
                                 for key, data in datasets.items()
@@ -1359,6 +1533,69 @@ class Runtime:
             await model.client.close()
         return None
 
+    @staticmethod
+    def _update_blocks(blocks, updates):
+        updates = TypeAdapter(dict[BlockNumber, Block | None]).validate_python(updates)
+        invalid = [index for index in updates if index > len(blocks)]
+        if invalid:
+            raise Failure(
+                f"修正组件序号 {invalid} 不存在；候选方案共 {len(blocks)} 项，序号为 1 至 {len(blocks)}。"
+                "主助手新增组件放 blocks，审阅助手新增组件放 addedBlocks；保留其他组件。"
+            )
+        result = []
+        for index, block in enumerate(blocks, 1):
+            replacement = updates.get(index, block)
+            if replacement is None:
+                continue
+            replacement = Block.model_validate(replacement)
+            if replacement.datasetId is None:
+                replacement = replacement.model_copy(update={"datasetId": Block.model_validate(block).datasetId})
+            result.append(replacement)
+        return result
+
+    def _publication_feedback(self, message, **details):
+        logger.warning("taskId=%s 发布需修正 reason=%s", self.task_id, message)
+        query_issues = [item for item in details.get("review", {}).get("issues", []) if item.get("target") == "query"]
+        if query_issues:
+            blocks = (self.pending_report or {}).get("blocks", [])
+            affected = set()
+            for issue in query_issues:
+                key = issue.get("datasetId")
+                index = issue.get("block")
+                if key is None and index and 1 <= index <= len(blocks):
+                    key = blocks[index - 1].get("datasetId")
+                if key in self.datasets:
+                    affected.add(key)
+            if not affected:
+                affected.update(block.get("datasetId") for block in blocks)
+            definitions = {}
+            for key in affected:
+                if key not in self.datasets:
+                    continue
+                data = self.datasets[key]
+                data = self.store.dataset_scripts(data, load=True) if data.get("scriptPath") else data
+                definitions[key] = {
+                    name: data[name]
+                    for name in (
+                        "script",
+                        "sql",
+                        "filters",
+                        "parameters",
+                        "timeBounds",
+                        "timeRange",
+                        "filterSources",
+                        "columns",
+                    )
+                    if name in data
+                }
+            details["repairDatasets"] = definitions
+        return {
+            "message": message,
+            **details,
+            "candidate": self.pending_report,
+            "nextStep": "保留候选中的正确组件和已验证数据。用 repairBlocks 按候选序号局部修正，blocks=[]；新增组件放 blocks。SQL 问题只重查受影响的数据集，再修正对应组件的数据集引用。",
+        }
+
     async def publish_report(
         self,
         datasetId: str,
@@ -1372,11 +1609,26 @@ class Runtime:
         replaceDatasets: dict[str, str] | None = None,
         skipReview: bool = False,
         additionalTimePresets: list[TimePreset] | None = None,
+        repairBlocks: dict[BlockNumber, Block | None] | None = None,
     ) -> dict:
-        """发布报表。additionalTimePresets 只填写用户明确追加的时间快捷项。修订用 blocks 追加图表，replaceBlocks 用从 1 开始的序号替换旧组件。改筛选时用 replaceDatasets 将旧 datasetId 映射到已试跑的新 datasetId，所有原组件自动换源，blocks 可传 []。可同时追加展示和调整控件。"""
+        """发布报表。发布失败后优先用 repairBlocks 按返回 candidate 中从1开始的序号替换组件，null明确删除，blocks=[]保留其余组件，新增放blocks。replaceBlocks仅用于替换已发布基础版本的组件。replaceDatasets将基础版本旧datasetId换为已试跑的新datasetId。controls默认使用输入框，用户要求候选下拉才选择select/searchSelect。"""
         replacements = replaceDatasets or {}
         try:
-            parsed = [Block.model_validate(block) for block in blocks]
+            parsed = TypeAdapter(list[Block]).validate_python(blocks)
+            if repairBlocks is not None:
+                if not self.pending_report:
+                    raise Failure("当前没有待修正的候选方案，请先提交完整 blocks")
+                if replaceBlocks or replacements:
+                    raise Failure("repairBlocks 修改候选方案，不与基础版本的 replaceBlocks/replaceDatasets 混用")
+                candidate = self.pending_report
+                datasetId = candidate["datasetId"]
+                parsed = self._update_blocks(candidate["blocks"], repairBlocks) + parsed
+                summary = summary if summary is not None else candidate.get("summary")
+                columnLabels = columnLabels if columnLabels is not None else candidate.get("columnLabels")
+                if controls is None:
+                    controls, only = candidate.get("controls"), candidate.get("only", False)
+                if additionalTimePresets is None:
+                    additionalTimePresets = candidate.get("additionalTimePresets")
             if self.probes:
                 aliases = {f"Q{i}": key for i, key in enumerate(self.probes, 1)}
                 datasetId = aliases.get(datasetId, datasetId)
@@ -1391,7 +1643,7 @@ class Runtime:
                 or any(key not in self.datasets for key in replacements.values())
             ):
                 raise Failure("换源请用基础版本的 datasetId 对应当前可用的数据集")
-            if self.original or replaceBlocks:
+            if repairBlocks is None and (self.original or replaceBlocks):
                 parsed = self._revision_blocks(parsed, datasetId, replaceBlocks, replacements)
             if not parsed:
                 raise Failure("请至少选择一个报表组件")
@@ -1399,13 +1651,29 @@ class Runtime:
             if summary is None and self.original:
                 summary = validate_summary(self.original.get("summary"))
         except ValidationError as error:
-            fields = "、".join(".".join(map(str, item["loc"])) for item in error.errors()[:3])
-            return {"message": f"请按组件结构修正字段 {fields}。每项必须有 kind，且仅使用工具声明的字段。"}
+            return self._publication_feedback(
+                "请按组件结构修正字段。每项必须有 kind，且仅使用工具声明的字段。",
+                validationErrors=json.loads(error.json(include_url=False, include_context=False)),
+            )
         except Failure as error:
-            return {"message": error.message}
+            return self._publication_feedback(error.message)
+        self.pending_report = dict(
+            datasetId=datasetId,
+            blocks=[
+                b.model_copy(update={"datasetId": b.datasetId or datasetId}).model_dump(
+                    exclude_none=True, exclude_unset=True
+                )
+                for b in parsed
+            ],
+            summary=summary,
+            columnLabels=columnLabels,
+            controls=controls,
+            only=only,
+            additionalTimePresets=additionalTimePresets,
+        )
         dataset_ids = dict.fromkeys(block.datasetId if block.datasetId is not None else datasetId for block in parsed)
         if any(key not in self.datasets for key in dataset_ids):
-            return {"message": "请使用当前报表已有或本次已试跑的 datasetId。"}
+            return self._publication_feedback("请使用当前报表已有或本次已试跑的 datasetId。")
         preferred = self.original["dataset"]["datasetId"] if self.original else datasetId
         preferred = replacements.get(preferred, preferred)
         primary_id = preferred if preferred in dataset_ids else next(iter(dataset_ids))
@@ -1438,20 +1706,11 @@ class Runtime:
         inherited = self.original.get("columnLabels", {}) if self.original else {}
         inherited = {name: label for name, label in inherited.items() if name in fields}
         try:
-            for block in parsed:
-                source = selected[block.datasetId or datasetId]
-                references = {
-                    v for v in (block.x, block.y, block.z, block.seriesField, block.noteField, block.statusField) if v
-                }
-                references.update(block.columns or [])
-                missing = references - source["columns"].keys()
-                if missing:
-                    return {
-                        "message": f"组件「{block.title or block.kind}」引用了不存在的字段：{'、'.join(sorted(missing))}。"
-                        f"本块已选数据集的实际字段：{'、'.join(source['columns'])}。请对照数据集目录修正本块。"
-                    }
+            parsed = validate_blocks(self.pending_report["blocks"], selected, primary_id)
             labels = column_labels(fields, inherited | (columnLabels or {}))
             filter_layout = self._filter_layout(controls, only, selected)
+            if filter_layout is not None:
+                refresh_options(dict(dataset=selected[primary_id], datasets=selected, filterLayout=filter_layout))
             primary = selected.pop(primary_id)
             layout = [block.model_dump(exclude_unset=True) for block in parsed]
             if not summary:
@@ -1471,8 +1730,40 @@ class Runtime:
                 if skipReview
                 else await self._review_presentation(summary, layout, labels, review_datasets, filter_layout, analysis)
             )
+            if review is not None:
+                if review.correctedSummary:
+                    summary = validate_summary(review.correctedSummary)
+                if review.correctedColumnLabels:
+                    labels = column_labels(fields, labels | review.correctedColumnLabels)
+                self.pending_report.update(summary=summary, columnLabels=labels)
             blocking = [] if review is None else [issue for issue in review.issues if issue.severity != "low"]
-            if blocking and review.correctedBlocks:
+            blocking = [
+                issue.model_copy(update={"datasetId": parsed[issue.block - 1].datasetId or primary_id})
+                if issue.datasetId is None and issue.block and 1 <= issue.block <= len(parsed)
+                else issue
+                for issue in blocking
+            ]
+            for issue in blocking:
+                logger.warning(
+                    "taskId=%s 审阅需修正 target=%s dataset=%s block=%s reason=%s",
+                    self.task_id,
+                    issue.target,
+                    issue.datasetId,
+                    issue.block,
+                    issue.message,
+                )
+            if review is not None and (review.blockUpdates or review.addedBlocks):
+                positions = {
+                    old: new
+                    for new, old in enumerate(
+                        (
+                            index
+                            for index in range(1, len(parsed) + 1)
+                            if review.blockUpdates.get(index, True) is not None
+                        ),
+                        1,
+                    )
+                }
                 corrected = [
                     block.model_copy(update={"seriesField": None})
                     if block.seriesField
@@ -1481,35 +1772,35 @@ class Runtime:
                         or block.seriesField in {block.x, block.y}
                     )
                     else block
-                    for block in review.correctedBlocks
+                    for block in self._update_blocks(parsed, review.blockUpdates) + review.addedBlocks
                 ]
-                valid = True
-                for block in corrected:
-                    source = review_datasets.get(block.datasetId or primary_id)
-                    references = {
-                        value
-                        for value in (block.x, block.y, block.z, block.seriesField, block.noteField, block.statusField)
-                        if value
-                    }
-                    references.update(block.columns or [])
-                    if source is None or references - source["columns"].keys():
-                        valid = False
-                        break
-                if valid:
-                    parsed = corrected
-                    layout = [block.model_dump(exclude_unset=True) for block in parsed]
-                    if review.correctedSummary:
-                        summary = validate_summary(review.correctedSummary)
-                    if review.correctedColumnLabels:
-                        labels = column_labels(fields, labels | review.correctedColumnLabels)
-                    blocking = []
-                    logger.info("taskId=%s 最终展示审阅已一次性修正 blocking=%s", self.task_id, len(review.issues))
-            if blocking:
-                return {
-                    "message": "最终展示审阅发现报表仍有需要修正的问题。",
-                    "review": review.model_dump(exclude_none=True),
-                }
-            await set_task_state(self.conversation, "review", "completed")
+                parsed = validate_blocks(corrected, review_datasets, primary_id)
+                layout = [block.model_dump(exclude_unset=True) for block in parsed]
+                self.pending_report.update(blocks=[dict(item) for item in layout], summary=summary, columnLabels=labels)
+                blocking = [
+                    issue.model_copy(update={"block": positions.get(issue.block)})
+                    for issue in blocking
+                    if issue.target == "query" or issue.block not in review.blockUpdates
+                ]
+                logger.info("taskId=%s 最终展示审阅已局部修正 blocks=%s", self.task_id, list(review.blockUpdates))
+            if (
+                blocking
+                or review is not None
+                and not review.approved
+                and not review.issues
+                and not (review.blockUpdates or review.addedBlocks)
+            ):
+                return self._publication_feedback(
+                    "最终展示审阅发现报表仍有需要修正的问题。",
+                    review=review.model_copy(update={"issues": blocking}).model_dump(exclude_none=True),
+                )
+            used = dict.fromkeys(item.get("datasetId") or primary_id for item in layout)
+            primary_id = primary_id if primary_id in used else next(iter(used))
+            primary = review_datasets[primary_id]
+            selected = {key: review_datasets[key] for key in used if key != primary_id}
+            if analysis and self.probes:
+                analysis["queries"] = [{**probe, "usedInReport": key in used} for key, probe in self.probes.items()]
+            await set_task_state(self.conversation, "review", "completed" if review is not None else "pending")
             self.sync_plan_activities()
             await set_task_state(self.conversation, "publish", "in_progress")
             self.sync_plan_activities()
@@ -1537,14 +1828,14 @@ class Runtime:
         except Failure as error:
             if error.code != 400:
                 raise
-            return {"message": error.message}
+            return self._publication_feedback(error.message)
 
     async def request_clarification(self, question: str) -> dict:
         """现有信息不足以确定业务口径时，可向用户提问并等待回答。"""
         question = " ".join(question.split())
         if not 1 <= len(question) <= 500 or any(c in "<>" or not c.isprintable() for c in question):
             return {"message": "请用五百字以内的单行纯文本向用户提问"}
-        with self.store.db(True) as db:
+        with self.store.db(scheduler=True) as db:
             task, _ = self.store.guard(db, self.task_id)
             payload = json.loads(task["payload"])
             output = dict(clarification=question)
@@ -1608,6 +1899,7 @@ class Runtime:
             result = await self.explore_display(instruction)
             if "reportId" in result or result.get("status") == "waiting_input":
                 return
+            context["candidateReport"] = result
         owns_model = self.model is None
         if owns_model:
             self.model = create_model(self)
@@ -1659,6 +1951,7 @@ class Runtime:
                 context["baseReport"]["timeRange"] = self.original["timeRange"]
             if "timePresets" in self.original:
                 context["baseReport"]["timePresets"] = self.original["timePresets"]
+        context["allowedFunctions"] = self.allowed_functions
         turn = UserMsg(name="user", content=dumps(context))
         try:
             while True:

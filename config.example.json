@@ -1,5 +1,4 @@
 {
-  "policy_version": "1",
   "tables": {
     "business_a": {"orders_readonly": ["id", "customer_id", "amount", "created_at", "status"]},
     "business_b": {"customers_readonly": ["id", "name"]}

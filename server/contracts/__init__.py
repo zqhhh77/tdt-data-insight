@@ -89,9 +89,9 @@ class Block(Strict):
     ]
     datasetId: str | None = None
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = None
-    x: str | None = None
-    y: str | None = None
-    z: str | None = None
+    x: str | None = Field(default=None, description="除 metric、table 外必填，引用当前数据集的分类或横轴字段。")
+    y: str | None = Field(default=None, description="除 table 外必填，引用当前数据集的数值字段；heatmap 为纵轴类别。")
+    z: str | None = Field(default=None, description="bubble、heatmap 必填，引用当前数据集的数值字段。")
     seriesField: str | None = None
     columns: list[str] | None = Field(default=None, min_length=1)
     unit: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = None

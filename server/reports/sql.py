@@ -4,7 +4,7 @@ from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
 from ..config import Failure
-from ..query.policy import validate
+from ..query.policy import QueryDefinitionError, sql_error_message, validate
 from .refresh import check_partition_range, date_value, query_filters
 
 
@@ -14,11 +14,21 @@ def prepare_sql(sql, data, values, tables, families, *, native_functions=None):
         raise Failure("查询为空或过长")
     try:
         tree = parse_one(sql, read="mysql")
-    except SqlglotError:
-        raise Failure("请提供单条只读参数化 SQL") from None
+    except SqlglotError as error:
+        raise Failure(sql_error_message(error)) from None
     schema = {db: dict(entries) for db, entries in tables.items()}
     months_by_family = {}
     bounds = data["timeBounds"]
+    normalized_table = False
+    for table in tree.find_all(exp.Table):
+        if table.db or table.name.count(".") != 1:
+            continue
+        db, name = table.name.split(".", 1)
+        if name not in tables.get(db, {}) and name not in families.get(db, {}):
+            continue
+        table.set("db", exp.to_identifier(db, quoted=True))
+        table.set("this", exp.to_identifier(name, quoted=True))
+        normalized_table = True
     for table in tree.find_all(exp.Table):
         db, prefix = table.db, table.name
         if prefix in tables.get(db, {}) or prefix not in families.get(db, {}) or (db, prefix) in months_by_family:
@@ -44,12 +54,13 @@ def prepare_sql(sql, data, values, tables, families, *, native_functions=None):
         months_by_family[db, prefix] = names
 
     # Validate the original text before any AST transformation can discard syntax or comments.
-    checked = validate(
-        sql,
-        {k: None if isinstance(v, list) else v for k, v in values.items()},
-        schema,
-        native_functions=native_functions,
-    )
+    validation_values = {k: None if isinstance(v, list) else v for k, v in values.items()}
+    try:
+        checked = validate(sql, validation_values, schema, native_functions=native_functions)
+    except QueryDefinitionError as error:
+        if not normalized_table or "查询对象不在授权范围内" not in error.message:
+            raise
+        checked = validate(tree.sql(dialect="mysql"), validation_values, schema, native_functions=native_functions)
     tree = parse_one(checked, read="mysql")
     referenced = {(col.table, col.name) for col in tree.find_all(exp.Column)}
     for table in list(tree.find_all(exp.Table)):
@@ -102,6 +113,9 @@ def execute_sql(sql, data, values, tables, query, policy, cancelled, progress=No
     )
     fresh = query.execute(statement, binds, policy, cancelled, progress, tables)
     if "columns" in data and list(data["columns"].items()) != list(fresh["columns"].items()):
-        raise Failure("不同筛选条件下的查询结果列或类型发生变化")
+        raise Failure(
+            "不同筛选条件下的查询结果列或类型发生变化",
+            details={"expectedColumns": data["columns"], "actualColumns": fresh["columns"]},
+        )
     fresh.pop("sql", None)
     return data | fresh | dict(parameters=values, queryVersion=3)

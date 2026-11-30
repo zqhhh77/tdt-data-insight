@@ -32,8 +32,8 @@ from ..query.service import QueryService
 from ..reports.refresh import filter_choices, refresh_parameters, relative_bounds, report_datasets
 from ..reports.scripts import build_query, execute_saved
 from ..reports.service import public_snapshot
-from ..security.auth import authenticate, rate_limit
-from ..tasks.store import LEGACY_EVENTS, PUBLIC_EVENTS, TERMINAL, Store, dumps, public_event, task_event, uid
+from ..security.auth import authenticate
+from ..tasks.store import LEGACY_EVENTS, PUBLIC_EVENTS, TERMINAL, Store, dumps, public_event, task_event
 
 SSE_HEARTBEAT_SECONDS = 10
 
@@ -90,16 +90,10 @@ def create_app(settings=None, store=None):
         app.state.choice_query = None
         app.state.query_executor = query_executor
 
-        def maintain():
-            with app.state.store.db(True) as db:
-                app.state.store.maintain(db)
-                for table in ("rate_limits", "streams"):
-                    db.exec_driver_sql(f"DELETE FROM {table} WHERE expires<%s", (time.time(),))
-
         async def supervise():
             while True:
                 try:
-                    await asyncio.to_thread(maintain)
+                    await asyncio.to_thread(app.state.store.maintain)
                 except Exception:
                     pass
                 await asyncio.sleep(2)
@@ -174,7 +168,6 @@ def create_app(settings=None, store=None):
 
     @app.post("/api/report-tasks")
     def generate(body: CreateTask, request: Request, identity=Depends(authenticate)):
-        rate_limit(request.app.state.store, "task:" + identity[0])
         payload = dict(instruction=body.instruction, categoryId=body.categoryId)
         task_id = request.app.state.store.submit(*identity[:2], "generate", payload, body.idempotencyKey)
         return accepted(request, task_id, identity)
@@ -200,7 +193,6 @@ def create_app(settings=None, store=None):
 
     @app.post("/api/reports/{report_id}/revisions")
     def revise(report_id: str, body: Revision, request: Request, identity=Depends(authenticate)):
-        rate_limit(request.app.state.store, "task:" + identity[0])
         payload = dict(reportId=report_id, baseVersion=body.baseVersion, instruction=body.instruction)
         task_id = request.app.state.store.submit(*identity[:2], "revision", payload, body.idempotencyKey)
         return accepted(request, task_id, identity)
@@ -311,7 +303,6 @@ def create_app(settings=None, store=None):
         query=Depends(choice_query),
     ):
         store = request.app.state.store
-        rate_limit(store, "choices:" + identity[0], maximum=120)
         report = store.report_snapshot(report_id, *identity[:2], version=v)
         cancelled = threading.Event()
         policy = identity[1]
@@ -344,8 +335,7 @@ def create_app(settings=None, store=None):
                     """SELECT r.id AS reportId,r.active_version AS version,r.updated,r.name,r.published_version AS publishedVersion,
                         c.id AS categoryId,c.name AS categoryName
                         FROM reports r JOIN report_categories c ON c.id=r.category_id
-                        WHERE r.scope=%s ORDER BY r.updated DESC LIMIT 100""",
-                    (identity[1].fingerprint(),),
+                        ORDER BY r.updated DESC LIMIT 100"""
                 )
                 .mappings()
                 .all()
@@ -450,22 +440,11 @@ def create_app(settings=None, store=None):
             cursor = max(0, int(supplied_cursor or "0"))
         except ValueError:
             raise Failure("事件游标不合法") from None
-        stream_id = uid()
-        with store.db(True) as db:
-            count = db.exec_driver_sql(
-                "SELECT COUNT(*) FROM streams WHERE owner=%s AND expires>%s", (identity[0], time.time())
-            ).scalar_one()
-            if count >= 3:
-                raise Failure("进度连接过多，请关闭其他页面", 429)
-            db.exec_driver_sql(
-                "INSERT INTO streams(id,owner,expires) VALUES(%s,%s,%s)", (stream_id, identity[0], time.time() + 35)
-            )
 
         def read(after):
             current = authenticate(request)
             state = store.task(task_id, *current[:2])
-            with store.db(True) as db:
-                db.exec_driver_sql("UPDATE streams SET expires=%s WHERE id=%s", (time.time() + 35, stream_id))
+            with store.db() as db:
                 rows = (
                     db.exec_driver_sql(
                         "SELECT seq,body FROM events WHERE task_id=%s AND seq>%s AND "
@@ -551,14 +530,6 @@ def create_app(settings=None, store=None):
                 yield sse("unavailable", message, dict(taskId=task_id, retryable=retryable))
             except SQLAlchemyError:
                 yield sse("unavailable", "进度服务暂不可用", dict(taskId=task_id, retryable=True))
-            finally:
-
-                def release():
-                    with store.db(True) as db:
-                        db.exec_driver_sql("DELETE FROM streams WHERE id=%s", (stream_id,))
-
-                with contextlib.suppress(SQLAlchemyError):
-                    await asyncio.to_thread(release)
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 

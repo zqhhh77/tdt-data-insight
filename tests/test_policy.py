@@ -64,6 +64,34 @@ def test_denied_function_names_the_function():
 
 
 @pytest.mark.parametrize(
+    "expression",
+    ["SPACE(3)", "DATABASE()", "SCHEMA()", "FROM_UNIXTIME(id)", "DATE_FORMAT(created_at, '%Y-%m')"],
+)
+def test_native_function_aliases_survive_both_sql_validation_passes(expression):
+    checked = validate(f"SELECT {expression} AS value FROM a.orders", {}, TABLES)
+    assert validate(checked, {}, TABLES)
+
+
+def test_rejected_function_uses_mysql_name_and_points_to_function_catalog():
+    with pytest.raises(QueryDefinitionError) as error:
+        validate("SELECT VERSION() AS value FROM a.orders", {}, TABLES)
+    assert "（VERSION）" in error.value.message
+    assert "CURRENT_VERSION" not in error.value.message
+    assert "allowedFunctions" in error.value.message
+
+
+@pytest.mark.parametrize("function", ["SLEEP(1)", "LOAD_FILE('/etc/passwd')", "GET_LOCK('x',1)"])
+def test_function_blocklist_takes_precedence_over_discovered_catalog(function):
+    with pytest.raises(QueryDefinitionError):
+        validate(
+            f"SELECT {function} AS value FROM a.orders",
+            {},
+            TABLES,
+            native_functions={"SLEEP", "LOAD_FILE", "GET_LOCK"},
+        )
+
+
+@pytest.mark.parametrize(
     "sql",
     [
         "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()",

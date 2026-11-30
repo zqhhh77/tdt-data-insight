@@ -1,4 +1,3 @@
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -35,7 +34,6 @@ class Policy(BaseModel):
     model_config = ConfigDict(extra="forbid")
     tables: dict[str, dict[str, ColumnRule]] = Field(default_factory=dict)
     table_families: dict[str, dict[str, ColumnRule]] = Field(default_factory=dict)
-    policy_version: str
     download: bool = False
     model_data_allowed: bool = False
     context: str = ""
@@ -70,12 +68,6 @@ class Policy(BaseModel):
             name: self.table_metadata[name].description if name in self.table_metadata else "" for name in sorted(names)
         }
 
-    def fingerprint(self):
-        values = self.model_dump(exclude={"table_metadata"})
-        if not values["table_families"]:
-            del values["table_families"]
-        return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
-
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="TDT_", env_file=".env", extra="ignore")
@@ -87,8 +79,6 @@ class Settings(BaseSettings):
     model_base_url: str | None = None
     model_name: str = ""
     model_context_tokens: int = Field(32768, ge=8192, le=2000000)
-    fast_single_query: bool = False
-    adaptive_reasoning: bool = False
     time_zone: ZoneInfo = DEFAULT_TIME_ZONE
     max_queue: int = Field(32, ge=1, le=1000)
     max_active: int = Field(2, ge=1, le=16)
@@ -108,7 +98,8 @@ class Settings(BaseSettings):
 
 
 class Failure(Exception):
-    def __init__(self, message="处理失败，请稍后重试", code=400, phase=None):
+    def __init__(self, message="处理失败，请稍后重试", code=400, phase=None, *, details=None):
         self.message, self.code = message, code
         self.phase = phase or {403: "denied", 409: "conflict", 503: "unavailable"}.get(code, "failed")
+        self.details = details or {}
         super().__init__(message)

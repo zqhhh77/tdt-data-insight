@@ -116,7 +116,14 @@ def chart(dataset, block, labels):
     for field in fields:
         raw = [row[field] for row in rows]
         if field in numeric:
-            numbers = [None if value is None else chart_value(value) for value in raw]
+            try:
+                numbers = [None if value is None else chart_value(value) for value in raw]
+            except Failure:
+                candidates = "、".join(name for name, kind in dataset["columns"].items() if kind in NUMERIC_COLUMNS)
+                raise Failure(
+                    f"组件“{block.title or block.kind}”的数值字段 {field} 包含非数值，请核对 x/y/z 绑定"
+                    + (f"；当前数据集的数值列：{candidates}" if candidates else "")
+                ) from None
             if not any(value is not None for value in numbers):
                 raise Failure("图表数值字段全部为空，请选择表格")
             values[field], suffix[field] = chart_numbers(numbers)
@@ -266,6 +273,55 @@ def chart(dataset, block, labels):
     return option
 
 
+def validate_blocks(blocks, datasets, default_id):
+    parsed = [Block.model_validate(block) for block in blocks]
+    if not parsed:
+        raise Failure("请至少选择一个报表组件")
+    for index, block in enumerate(parsed, 1):
+        key = block.datasetId if block.datasetId is not None else default_id
+        data = datasets.get(key)
+        prefix = f"组件第 {index} 项「{block.title or block.kind}」（数据集 {key}）"
+        if data is None:
+            raise Failure(f"{prefix}引用了不存在的数据集，可用数据集：{'、'.join(datasets)}")
+        columns = data["columns"]
+        required = [] if block.kind == "table" else ["y"]
+        if block.kind not in {"table", "metric"}:
+            required.append("x")
+        if block.kind in {"bubble", "heatmap"}:
+            required.append("z")
+        missing = [name for name in required if not getattr(block, name)]
+        references = {
+            name: getattr(block, name)
+            for name in ("x", "y", "z", "seriesField", "noteField", "statusField")
+            if getattr(block, name) is not None
+        }
+        unknown = [f"{name}={value}" for name, value in references.items() if value not in columns]
+        unknown.extend(f"columns={name}" for name in block.columns or [] if name not in columns)
+        if missing or unknown:
+            problems = []
+            if missing:
+                problems.append(f"缺少必填绑定：{'、'.join(missing)}")
+            if unknown:
+                problems.append(f"引用了不存在的字段：{'、'.join(unknown)}")
+            available = "、".join(f"{name}({kind})" for name, kind in columns.items())
+            raise Failure(f"{prefix}{'；'.join(problems)}。实际字段：{available}。请仅修正此组件，保留其他组件。")
+        if block.seriesField is not None and (
+            block.kind not in ("bar", "horizontalBar", "line", "area") or block.seriesField in (block.x, block.y)
+        ):
+            raise Failure(f"{prefix}系列字段需引用柱状图或趋势图中独立于横纵轴的分类字段")
+        if block.columns is not None and (block.kind != "table" or len(set(block.columns)) != len(block.columns)):
+            raise Failure(f"{prefix}明细展示列须为该表中互不重复的字段")
+        if block.title:
+            plain_text(block.title, "组件标题")
+        if block.kind == "metric" and (data.get("truncated") or len(data.get("rows", [])) > 1):
+            raise Failure(f"{prefix}指标卡必须使用未截断的单行汇总结果")
+        if block.noteField is not None and block.kind != "metric":
+            raise Failure(f"{prefix}指标辅助字段必须引用本指标卡的数据字段")
+        if block.statusField is not None and block.kind != "table":
+            raise Failure(f"{prefix}状态字段必须引用本明细表的数据字段")
+    return parsed
+
+
 def render(
     dataset,
     blocks,
@@ -282,10 +338,8 @@ def render(
     structured=False,
 ):
     summary = validate_summary(summary)
-    parsed = [Block.model_validate(block) for block in blocks]
-    if not parsed:
-        raise Failure("请至少选择一个报表组件")
     datasets = {dataset.get("datasetId"): dataset, **(datasets or {})}
+    parsed = validate_blocks(blocks, datasets, dataset.get("datasetId"))
     if date_format != "original":
         pattern = {"YYYY-MM-DD": "%Y-%m-%d", "YYYY/MM/DD": "%Y/%m/%d", "YYYY年MM月DD日": "%Y年%m月%d日"}[date_format]
         for key, data in datasets.items():
@@ -312,36 +366,8 @@ def render(
     for block in parsed:
         key = block.datasetId if block.datasetId is not None else dataset.get("datasetId")
         data = datasets.get(key)
-        if data is None:
-            raise Failure("组件引用了不存在的数据集")
-        if block.seriesField is not None and (
-            block.kind not in ("bar", "horizontalBar", "line", "area")
-            or block.seriesField not in data["columns"]
-            or block.seriesField in (block.x, block.y)
-        ):
-            raise Failure("系列字段需引用柱状图或趋势图中独立于横纵轴的分类字段")
-        if block.columns is not None and (
-            block.kind != "table"
-            or len(set(block.columns)) != len(block.columns)
-            or set(block.columns) - data["columns"].keys()
-        ):
-            raise Failure("明细展示列须为该表中互不重复的字段")
-        if block.title:
-            plain_text(block.title, "组件标题")
-        if block.kind != "table" and (
-            block.y not in data["columns"] or block.kind != "metric" and block.x not in data["columns"]
-        ):
-            raise Failure("报表引用了不存在的字段")
-        if block.kind in ("bubble", "heatmap") and block.z not in data["columns"]:
-            raise Failure("气泡图或热力图需要指定对应的数值字段")
-        if block.kind == "metric" and (data["truncated"] or len(data["rows"]) > 1):
-            raise Failure("指标卡必须使用未截断的单行汇总结果")
         metric = None
         note = None
-        if block.noteField is not None and (block.kind != "metric" or block.noteField not in data["columns"]):
-            raise Failure("指标辅助字段必须引用本指标卡的数据字段")
-        if block.statusField is not None and (block.kind != "table" or block.statusField not in data["columns"]):
-            raise Failure("状态字段必须引用本明细表的数据字段")
         if block.kind not in ("table", "heatmap"):
             numeric_columns[key].add(block.y)
         if block.kind in ("scatter", "bubble"):
@@ -532,10 +558,10 @@ class ReportService:
         if len(content.encode("utf-8")) > 8_000_000:
             raise Failure("报表产物过大，请减少组件或数据范围")
         self.store.progress(task_id, "publish")
-        with self.store.db(True) as db:
+        with self.store.db(scheduler=True) as db:
             task, policy = self.store.guard(db, task_id)
             if task["kind"] != "generate":
-                current = self.store.report_record(db, report_id, policy)
+                current = self.store.report_record(db, report_id, policy, for_update=True)
                 if (
                     current["active_version"] != payload["baseVersion"]
                     or self.store.next_version(db, report_id) != version
@@ -552,8 +578,8 @@ class ReportService:
             if task["kind"] == "generate":
                 category_id = payload.get("categoryId") or self.store.legacy_category(db, task["owner"])
                 db.exec_driver_sql(
-                    "INSERT INTO reports(id,owner,scope,active_version,updated,category_id) VALUES(%s,%s,%s,%s,%s,%s)",
-                    (report_id, task["owner"], task["scope"], version, time.time(), category_id),
+                    "INSERT INTO reports(id,owner,active_version,updated,category_id) VALUES(%s,%s,%s,%s,%s)",
+                    (report_id, task["owner"], version, time.time(), category_id),
                 )
             else:
                 db.exec_driver_sql(

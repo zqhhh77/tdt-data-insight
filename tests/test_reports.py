@@ -34,6 +34,13 @@ def options(html):
     return [json.loads(unescape(value)) for value in re.findall(r' data-option="([^"]*)"', html)]
 
 
+def test_chart_binding_error_identifies_the_field_and_available_numeric_column():
+    data = dict(dataset(), columns={"category": "string", "total": "decimal"})
+    with pytest.raises(Failure, match="数值字段 category.*数值列：total"):
+        render(data, [{"kind": "bar", "x": "total", "y": "category"}], "id", 1)
+    assert options(render(data, [{"kind": "bar", "x": "category", "y": "total"}], "id", 1))
+
+
 def test_report_only_exports_public_data():
     html = render(
         dataset(),
@@ -587,7 +594,7 @@ def test_varied_charts_support_more_than_eight_blocks_and_categories():
     assert series[6]["data"][-1]["value"] == [10, 20]
     assert series[7]["data"][0]["symbolSize"] < series[7]["data"][-1]["symbolSize"]
     assert series[8]["data"][-1]["value"] == [9, 9, 30]
-    with pytest.raises(Failure, match="指定对应的数值字段"):
+    with pytest.raises(Failure, match="缺少必填绑定：z"):
         render(data, [{"kind": "bubble", "x": "数量", "y": "比率"}], "id", 1)
 
 

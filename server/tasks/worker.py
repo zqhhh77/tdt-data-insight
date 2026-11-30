@@ -1,7 +1,9 @@
 import asyncio
 import threading
-import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
+
+from sqlalchemy.exc import DBAPIError
 
 from ..agent.runtime import Runtime
 from ..config import Failure, Settings
@@ -26,25 +28,28 @@ async def execute(settings, store, query, reports, task, model=None, shutdown=No
     try:
         while not pending.done():
             await asyncio.wait({pending}, timeout=1)
-            with store.db(True) as db:
+            if pending.done():
+                break
+            with store.db() as db:
                 row = (
-                    db.exec_driver_sql("SELECT status,cancel FROM tasks WHERE id=%s", (task["id"],)).mappings().first()
+                    db.exec_driver_sql("SELECT status,phase,cancel FROM tasks WHERE id=%s", (task["id"],))
+                    .mappings()
+                    .first()
                 )
                 if row["status"] == "running":
                     db.exec_driver_sql(
-                        "UPDATE tasks SET lease=%s WHERE id=%s", (time.time() + settings.lease_seconds, task["id"])
+                        "UPDATE tasks SET lease=UNIX_TIMESTAMP(NOW(6)) + %s WHERE id=%s AND status='running'",
+                        (settings.lease_seconds, task["id"]),
                     )
-                stop = (
-                    row["cancel"]
-                    or row["status"] in {"failed", "cancelled"}
-                    or shutdown is not None
-                    and shutdown.is_set()
-                )
+            stop = (
+                row["cancel"] or row["status"] in {"failed", "cancelled"} or shutdown is not None and shutdown.is_set()
+            )
             if stop:
                 logger.info(
-                    "taskId=%s Worker 请求停止 status=%s cancel=%s shutdown=%s",
+                    "taskId=%s Worker 请求停止 status=%s phase=%s cancel=%s shutdown=%s",
                     task["id"],
                     row["status"],
+                    row["phase"],
                     row["cancel"],
                     shutdown is not None and shutdown.is_set(),
                 )
@@ -71,8 +76,22 @@ async def execute(settings, store, query, reports, task, model=None, shutdown=No
         logger.warning("taskId=%s 任务失败 phase=%s code=%s", task["id"], error.phase, error.code)
         store.finish(task["id"], error.phase)
     except Exception as error:
-        logger.error("taskId=%s 任务异常 error=%s", task["id"], type(error).__name__)
+        number = error.orig.args[0] if isinstance(error, DBAPIError) and error.orig.args else "-"
+        frame = traceback.extract_tb(error.__traceback__)[-1]
+        logger.error(
+            "taskId=%s 任务异常 error=%s errno=%s location=%s:%s",
+            task["id"],
+            type(error).__name__,
+            number,
+            frame.name,
+            frame.lineno,
+        )
         store.finish(task["id"])
+    finally:
+        if not pending.done():
+            cancelled.set()
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 async def run():
@@ -81,7 +100,7 @@ async def run():
     store, query = Store(settings), QueryService(settings)
     reports, worker = ReportService(store), uid()
     logger.info("Worker 已启动 worker=%s maxActive=%s", worker, settings.max_active)
-    active = set()
+    active = {}
     shutdown = threading.Event()
     executor = ThreadPoolExecutor(max_workers=settings.max_active, thread_name_prefix="tdt-analysis")
     loop = asyncio.get_running_loop()
@@ -91,14 +110,18 @@ async def run():
 
     try:
         while True:
-            for job in active:
+            for job in list(active):
                 if job.done():
-                    job.result()
-            active = {job for job in active if not job.done()}
+                    try:
+                        job.result()
+                    except DBAPIError as error:
+                        number = error.orig.args[0] if error.orig.args else "-"
+                        logger.error("taskId=%s 任务收尾数据库操作失败 errno=%s，Worker 继续运行", active[job], number)
+                    del active[job]
             if len(active) < settings.max_active:
                 task = await asyncio.to_thread(store.claim, worker)
                 if task:
-                    active.add(loop.run_in_executor(executor, run_task, task))
+                    active[loop.run_in_executor(executor, run_task, task)] = task["id"]
                     continue
             await asyncio.sleep(0.5)
     finally:

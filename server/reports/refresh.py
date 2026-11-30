@@ -322,7 +322,7 @@ def validate_filter(name, spec, value):
     field = f"筛选参数 {name}（{spec['label']}）"
     kind = spec["type"]
     expected = {
-        "string": "非空字符串（最多一千字符）",
+        "string": "字符串（最多一千字符）",
         "integer": "整数",
         "number": "有限数值",
         "boolean": "布尔值（true 或 false）",
@@ -336,13 +336,13 @@ def validate_filter(name, spec, value):
         if isinstance(value, list):
             raise Failure(f"{field} 是单值项，请传入单个{expected}")
         values = [] if value is None else [value]
-    if spec["required"] and not values:
+    if spec["required"] and (not values or kind == "string" and any(item == "" for item in values)):
         raise Failure(f"请填写{field}")
     for item in values:
         if not (
             kind == "string"
             and isinstance(item, str)
-            and 0 < len(item) <= 1000
+            and len(item) <= 1000
             or kind == "integer"
             and type(item) is int
             or kind == "number"

@@ -24,10 +24,15 @@ def script_definition(script, filters, bounds, time_range):
             TypeAdapter(TimeRange).validate_python(time_range), mode="json", exclude_none=True
         )
     except ValidationError as error:
-        raise Failure(f"筛选定义或时间规则校验失败：{error}") from None
+        raise Failure(
+            f"筛选定义或时间规则校验失败：{error}",
+            details={"validationErrors": json.loads(error.json(include_url=False, include_context=False))},
+        ) from None
     specs = {name: spec.model_dump() for name, spec in specs.items()}
     for name, spec in specs.items():
         validate_filter(name, spec, spec["default"])
+        if spec["type"] == "string" and not spec["multiple"] and not spec["required"] and spec["default"] == "":
+            spec["default"] = None
     if bounds or mode != "fixed":
         if (
             len(bounds) != 2

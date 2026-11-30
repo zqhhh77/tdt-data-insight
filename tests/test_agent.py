@@ -4,6 +4,7 @@ import re
 from contextlib import nullcontext
 from datetime import datetime
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -13,6 +14,8 @@ from agentscope.message import AssistantMsg, TextBlock, ThinkingBlock, UserMsg
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.state import AgentState, Task
 from agentscope.tool import FunctionTool, TaskGet, TaskList
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from server.agent.model import BudgetedModel, create_model
 from server.agent.planner import plan_report
@@ -215,6 +218,16 @@ async def test_failed_trial_logs_original_error_without_publishing_sql(caplog):
     assert sql not in public and "bad_field" not in public
 
 
+async def test_metadata_catalog_includes_native_function_names_before_sql_generation():
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "catalog"}, Event())
+    runtime.guard = Mock(return_value=({}, Policy(tables={"a": {"orders": ["id"]}})))
+    catalog = await runtime.discover_metadata()
+    assert {"SPACE", "REPEAT", "DATABASE", "SCHEMA", "DATE_FORMAT"} <= set(catalog["allowedFunctions"])
+    assert not {"TIME_TO_STR", "CURRENT_SCHEMA", "SLEEP"} & set(catalog["allowedFunctions"])
+    runtime.metadata_result = {"allowedFunctions": catalog["allowedFunctions"] + ["REPLACE"]}
+    assert "REPLACE" in (await runtime.discover_metadata())["allowedFunctions"]
+
+
 @pytest.mark.parametrize("tool_name", ["trial_report_sql", "explore_sql_batch", "publish_query_report"])
 def test_sql_tools_expose_shared_filter_and_time_contracts(tool_name):
     runtime = Runtime(Settings(_env_file=None), None, None, None, {"id": "schema"}, Event())
@@ -226,10 +239,18 @@ def test_sql_tools_expose_shared_filter_and_time_contracts(tool_name):
     assert any(item.get("enum") == ["fixed", "last7Days"] for item in schema["properties"]["timeRange"]["anyOf"])
 
 
+def test_sql_tools_expose_diagnostic_result_use_without_a_publishable_dataset():
+    runtime = Runtime(Settings(_env_file=None), None, None, None, {"id": "schema"}, Event())
+    trial = runtime.wrap(runtime.trial_report_sql).input_schema
+    assert trial["properties"]["resultUse"]["enum"] == ["report", "diagnostic"]
+    batch = runtime.wrap(runtime.explore_sql_batch).input_schema
+    item = batch["$defs"][batch["properties"]["probes"]["items"]["$ref"].split("/")[-1]]
+    assert item["properties"]["resultUse"]["enum"] == ["report", "diagnostic"]
+
+
 @pytest.mark.parametrize("column", ["recordtime", "not_authorized"])
 async def test_delegated_schema_checks_actual_fields_and_uses_child_budget(column):
     policy = Policy(
-        policy_version="1",
         tables={"port": {"filings": ["recordtime"]}},
         table_metadata={"port.filings": {"description": "进出港报备", "columns": {"recordtime": "报备时间"}}},
     )
@@ -339,11 +360,11 @@ def test_report_tools_follow_the_requested_work_and_available_data():
 
     assert fallback_offered() == {"explore_sql_batch", "request_clarification"}
     runtime.datasets.update({str(index): {} for index in range(4)})
-    assert fallback_offered() == {"publish_report", "request_clarification"}
+    assert fallback_offered() == {"explore_sql_batch", "publish_report", "request_clarification"}
 
 
 async def test_structured_report_plan_routes_semantics_without_keyword_matching():
-    policy = Policy(policy_version="1", tables={"main": {"alarms": ["time", "type"]}})
+    policy = Policy(tables={"main": {"alarms": ["time", "type"]}})
     runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "plan"}, Event())
     runtime.consume = Mock(return_value=1)
     scopes = []
@@ -389,7 +410,7 @@ async def test_existing_report_uses_direct_plan_without_model_call():
     runtime.create_child_model = Mock()
 
     state = AgentState(session_id="revision-plan")
-    approach = await plan_report(runtime, "把第二张图移到前面", Policy(policy_version="1"), state, base_report=True)
+    approach = await plan_report(runtime, "把第二张图移到前面", Policy(), state, base_report=True)
 
     assert approach == "direct"
     assert [task.metadata["capability"] for task in state.tasks_context.tasks] == [
@@ -470,13 +491,37 @@ async def test_batch_fatal_error_waits_for_sibling_cleanup():
     assert stopped.is_set()
 
 
-async def test_child_batch_cleanup_does_not_cancel_parent_queries():
+async def test_batch_keeps_report_and_diagnostic_uses_separate_for_the_same_sql():
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "batch-use"}, Event())
+    runtime.authorized_tables = {}
+    calls = []
+
+    async def trial(activity, sql, filters, **options):
+        calls.append(options.get("resultUse", "report"))
+        if options.get("resultUse") == "diagnostic":
+            return {"resultUse": "diagnostic", "returnedRows": 1, "truncated": False}
+        return {"datasetId": "report", "returnedRows": 1, "truncated": False}
+
+    runtime._run_trial = trial
+    result = await runtime.explore_sql_batch(
+        [
+            {"purpose": "确认格式", "sql": "SELECT 1", "resultUse": "diagnostic"},
+            {"purpose": "正式指标", "sql": "SELECT 1"},
+        ]
+    )
+
+    assert sorted(calls) == ["diagnostic", "report"]
+    assert "datasetId" not in result["results"][0]
+    assert result["results"][1]["datasetId"] == "report"
+
+
+async def test_child_batch_failure_keeps_successful_sibling_results():
     runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "batch"}, Event())
     runtime.authorized_tables = {}
+    runtime.guard = Mock()
     entered = asyncio.Event()
     release, finished = Event(), Event()
     loop = asyncio.get_running_loop()
-    slow_task = None
 
     def query():
         loop.call_soon_threadsafe(entered.set)
@@ -489,29 +534,22 @@ async def test_child_batch_cleanup_does_not_cancel_parent_queries():
             finished.set()
 
     async def trial(sql, filters, purpose, activity_id):
-        nonlocal slow_task
         if sql == "failed":
             await entered.wait()
             raise Failure("子查询不可用", 503)
-        slow_task = asyncio.current_task()
         return await runtime.blocking(query)
 
     runtime._trial_report_sql = trial
     batch = asyncio.create_task(runtime.explore_sql_batch([{"sql": "failed"}, {"sql": "slow"}]))
-
-    async def wait_for_cleanup():
-        await entered.wait()
-        while not slow_task.cancelling():
-            await asyncio.sleep(0)
-
     try:
-        await asyncio.wait_for(wait_for_cleanup(), 2)
+        await asyncio.wait_for(entered.wait(), 2)
         assert not batch.done()
         assert not finished.is_set()
     finally:
         release.set()
-    with pytest.raises(Failure, match="子查询不可用"):
-        await batch
+    batch_result = await batch
+    assert batch_result["results"][0]["message"] == "子查询不可用"
+    assert batch_result["results"][1]["datasetId"] == "next"
     assert finished.is_set()
     assert not runtime.cancelled.is_set()
     result = await runtime.explore_sql_batch([{"sql": "next"}])
@@ -519,7 +557,29 @@ async def test_child_batch_cleanup_does_not_cancel_parent_queries():
     runtime.store.finish.assert_not_called()
 
 
-@pytest.mark.parametrize("stop_source", ["user", "shutdown"])
+@pytest.mark.parametrize(
+    "error", [PoolTimeout("pool busy"), TimeoutError(), Failure("查询执行超时", 409, "query_timeout")]
+)
+async def test_batch_timeout_is_returned_for_correction(error):
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "batch"}, Event())
+    runtime.authorized_tables = {}
+    runtime.guard = Mock()
+
+    async def trial(sql, *args, **kwargs):
+        if sql == "slow":
+            raise error
+        return {"datasetId": "ready", "returnedRows": 1, "truncated": False}
+
+    runtime._trial_report_sql = trial
+    result = await runtime.explore_sql_batch([{"sql": "slow"}, {"sql": "ready"}])
+
+    assert "message" in result["results"][0]
+    assert result["results"][1]["datasetId"] == "ready"
+    assert not runtime.cancelled.is_set()
+    runtime.store.finish.assert_not_called()
+
+
+@pytest.mark.parametrize("stop_source", ["user", "shutdown", "failed"])
 async def test_worker_cancels_whole_task_and_waits_for_query_cleanup(stop_source, monkeypatch, caplog):
     caplog.set_level("INFO", logger="server.report")
     observed = asyncio.Event()
@@ -528,9 +588,10 @@ async def test_worker_cancels_whole_task_and_waits_for_query_cleanup(stop_source
     if stop_source == "shutdown":
         shutdown.set()
     store, db = Mock(), Mock()
-    store.db.side_effect = lambda *args: nullcontext(db)
+    store.db.side_effect = lambda *args, **kwargs: nullcontext(db)
     db.exec_driver_sql.return_value.mappings.return_value.first.return_value = {
-        "status": "running",
+        "status": "failed" if stop_source == "failed" else "running",
+        "phase": "timeout" if stop_source == "failed" else "query",
         "cancel": stop_source == "user",
     }
 
@@ -559,8 +620,108 @@ async def test_worker_cancels_whole_task_and_waits_for_query_cleanup(stop_source
         release.set()
     await asyncio.wait_for(pending, 2)
     assert finished.is_set()
-    store.finish.assert_called_once_with("stop", "cancelled" if stop_source == "user" else "worker_lost")
+    if stop_source == "failed":
+        store.finish.assert_not_called()
+        assert "status=failed phase=timeout" in caplog.text
+    else:
+        store.finish.assert_called_once_with("stop", "cancelled" if stop_source == "user" else "worker_lost")
     assert "Worker 请求停止" in caplog.text
+
+
+@pytest.mark.parametrize("errno", [4012, 6002])
+@pytest.mark.parametrize("failure_phase", ["read", "update"])
+async def test_worker_stops_task_on_heartbeat_error_without_retrying(errno, failure_phase, monkeypatch, caplog):
+    store, db = Mock(), Mock()
+    store.db.side_effect = lambda *args, **kwargs: nullcontext(db)
+    release = asyncio.Event()
+    calls = 0
+    finished = False
+    reads = 0
+    writes = 0
+
+    async def run(runtime):
+        nonlocal calls, finished
+        calls += 1
+        try:
+            await release.wait()
+        finally:
+            finished = True
+
+    def execute(sql, _params):
+        nonlocal reads, writes
+        if sql.startswith("SELECT"):
+            reads += 1
+            if failure_phase == "read":
+                raise OperationalError(None, None, RuntimeError(errno, "Transaction failed"))
+            row = {
+                "status": "running",
+                "phase": "model",
+                "cancel": 0,
+            }
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(first=lambda: row))
+        writes += 1
+        raise OperationalError(None, None, RuntimeError(errno, "Transaction failed"))
+
+    db.exec_driver_sql.side_effect = execute
+    monkeypatch.setattr(Runtime, "run", run)
+    await asyncio.wait_for(
+        worker.execute(Settings(_env_file=None), store, None, None, {"id": "t", "kind": "generate"}), 4
+    )
+
+    assert calls == 1 and finished and reads == 1
+    assert writes == int(failure_phase == "update")
+    store.engine.dispose.assert_not_called()
+    store.finish.assert_called_once_with("t")
+    assert f"errno={errno}" in caplog.text
+
+
+async def test_worker_surfaces_claim_error_without_polling_again(monkeypatch):
+    store, query, executor = Mock(), Mock(), Mock()
+    error = OperationalError(None, None, RuntimeError(6325, "ob clog disk hang"))
+    store.claim.side_effect = error
+    settings = Settings(_env_file=None)
+    monkeypatch.setattr(worker, "Settings", lambda: settings)
+    monkeypatch.setattr(worker, "Store", lambda *_: store)
+    monkeypatch.setattr(worker, "QueryService", lambda *_: query)
+    monkeypatch.setattr(worker, "ThreadPoolExecutor", lambda **_: executor)
+
+    with pytest.raises(OperationalError) as raised:
+        await worker.run()
+
+    assert raised.value is error
+    store.claim.assert_called_once()
+    executor.shutdown.assert_called_once_with(wait=True)
+    store.engine.dispose.assert_called_once()
+    query.engine.dispose.assert_called_once()
+
+
+async def test_worker_keeps_polling_when_one_task_cannot_persist_its_final_state(monkeypatch, caplog):
+    store, query, executor = Mock(), Mock(), Mock()
+    store.claim.side_effect = [{"id": "failed-task", "kind": "generate"}, None]
+    settings = Settings(_env_file=None, max_active=1)
+    monkeypatch.setattr(worker, "Settings", lambda: settings)
+    monkeypatch.setattr(worker, "Store", lambda *_: store)
+    monkeypatch.setattr(worker, "QueryService", lambda *_: query)
+    monkeypatch.setattr(worker, "ThreadPoolExecutor", lambda **_: executor)
+    loop = asyncio.get_running_loop()
+    failed = loop.create_future()
+    failed.set_exception(OperationalError(None, None, RuntimeError(4012, "Transaction result is unknown")))
+    monkeypatch.setattr(loop, "run_in_executor", lambda *_: failed)
+
+    async def call(function, *args):
+        return function(*args)
+
+    async def stop(_seconds):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker.asyncio, "to_thread", call)
+    monkeypatch.setattr(worker.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await worker.run()
+
+    assert store.claim.call_count == 2
+    assert "taskId=failed-task" in caplog.text and "errno=4012" in caplog.text
+    executor.shutdown.assert_called_once_with(wait=True)
 
 
 async def test_filter_revision_batch_validates_shared_trials_and_returns_replacements():
@@ -610,7 +771,7 @@ async def test_filter_revision_batch_validates_shared_trials_and_returns_replace
 async def test_filter_revision_finishes_in_two_parent_model_calls_after_batch_validation():
     task = {"id": "fast-revision", "status": "running"}
     db, store = Mock(), Mock()
-    store.db.side_effect = lambda *args: nullcontext(db)
+    store.db.side_effect = lambda *args, **kwargs: nullcontext(db)
     db.exec_driver_sql.return_value.scalar_one.side_effect = lambda: task["status"]
     runtime = Runtime(Settings(_env_file=None), store, None, None, task, Event())
     runtime.guard = Mock()
@@ -668,9 +829,9 @@ async def test_component_deletion_uses_one_parent_call_without_querying_data():
         "kind": "revision",
         "payload": json.dumps({"instruction": "删除船体材质分布组件"}),
     }
-    policy = Policy(policy_version="test", model_data_allowed=True)
+    policy = Policy(model_data_allowed=True)
     db, store, reports = Mock(), Mock(), Mock()
-    store.db.side_effect = lambda *args: nullcontext(db)
+    store.db.side_effect = lambda *args, **kwargs: nullcontext(db)
     store.guard.return_value = (task, policy)
     db.exec_driver_sql.return_value.scalar_one.side_effect = lambda: task["status"]
     runtime = Runtime(Settings(_env_file=None), store, None, reports, task, Event())
@@ -770,7 +931,7 @@ async def test_component_deletion_uses_one_parent_call_without_querying_data():
 
 
 async def test_validation_subagents_overlap_and_keep_separate_budgets():
-    policy = Policy(policy_version="1", tables={})
+    policy = Policy(tables={})
     runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "validation"}, Event())
     runtime.authorized_tables = {}
     runtime.guard = Mock(return_value=({}, policy))
@@ -837,7 +998,7 @@ async def test_validation_subagents_overlap_and_keep_separate_budgets():
 
 
 async def test_failed_validation_child_does_not_finish_parent_task():
-    policy = Policy(policy_version="1", tables={})
+    policy = Policy(tables={})
     runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "validation"}, Event())
     runtime.authorized_tables = {}
     runtime.guard = Mock(return_value=({}, policy))
@@ -880,7 +1041,7 @@ async def test_failed_validation_child_does_not_finish_parent_task():
 
 
 async def test_display_explorer_uses_child_budget_and_returns_verified_plan():
-    policy = Policy(policy_version="1", tables={})
+    policy = Policy(tables={})
     reports = Mock()
     reports.publish.return_value = {"reportId": "report"}
     runtime = Runtime(
@@ -896,7 +1057,7 @@ async def test_display_explorer_uses_child_budget_and_returns_verified_plan():
     runtime.consume = Mock(return_value=1)
 
     async def explore_sql_batch(probes, filters=None):
-        assert [probe["purpose"] for probe in probes] == ["每日趋势", "类型分布", "功率分布"]
+        assert [probe["purpose"] for probe in probes] == ["每日趋势", "类型分布", "功率分布", "设备概况"]
         runtime.datasets.update(
             {
                 "daily": {
@@ -920,6 +1081,13 @@ async def test_display_explorer_uses_child_budget_and_returns_verified_plan():
                     "returnedRows": 2,
                     "truncated": False,
                 },
+                "single": {
+                    "datasetId": "single",
+                    "columns": {"name": "string", "age": "integer", "status": "string"},
+                    "rows": [{"name": "设备A", "age": 3, "status": "正常"}],
+                    "returnedRows": 1,
+                    "truncated": False,
+                },
             }
         )
         runtime.probes.update(
@@ -927,9 +1095,17 @@ async def test_display_explorer_uses_child_budget_and_returns_verified_plan():
                 "daily": {"question": "每日趋势", "returnedRows": 2},
                 "types": {"question": "类型分布", "returnedRows": 2},
                 "nullable": {"question": "功率分布", "returnedRows": 2},
+                "single": {"question": "设备概况", "returnedRows": 1},
             }
         )
-        return {"results": [{"datasetId": "daily"}, {"datasetId": "types"}, {"datasetId": "nullable"}]}
+        return {
+            "results": [
+                {"datasetId": "daily"},
+                {"datasetId": "types"},
+                {"datasetId": "nullable"},
+                {"datasetId": "single"},
+            ]
+        }
 
     runtime.explore_sql_batch = explore_sql_batch
     scopes = []
@@ -945,6 +1121,7 @@ async def test_display_explorer_uses_child_budget_and_returns_verified_plan():
                             {"purpose": "每日趋势", "sql": "SELECT date,total"},
                             {"purpose": "类型分布", "sql": "SELECT type,total"},
                             {"purpose": "功率分布", "sql": "SELECT name,power"},
+                            {"purpose": "设备概况", "sql": "SELECT name,age,status"},
                         ],
                         "filters": {},
                     },
@@ -957,6 +1134,7 @@ async def test_display_explorer_uses_child_budget_and_returns_verified_plan():
                             {"datasetId": "Q1", "purpose": "展示每日趋势"},
                             {"datasetId": "Q2", "purpose": "展示类型分布"},
                             {"datasetId": "Q3", "purpose": "展示功率分布"},
+                            {"datasetId": "Q4", "purpose": "展示设备概况"},
                         ],
                         "blocks": [
                             {"kind": "line", "datasetId": "Q1", "title": "每日趋势", "x": "date", "y": "total"},
@@ -967,6 +1145,12 @@ async def test_display_explorer_uses_child_budget_and_returns_verified_plan():
                                 "title": "功率分布",
                                 "x": "name",
                                 "y": "power",
+                            },
+                            {
+                                "kind": "table",
+                                "datasetId": "Q4",
+                                "title": "设备概况",
+                                "columns": ["name", "age", "status"],
                             },
                         ],
                         "summary": "本报表展示每日变化趋势和报警类型分布。",
@@ -983,14 +1167,20 @@ async def test_display_explorer_uses_child_budget_and_returns_verified_plan():
     runtime.create_child_model = child_model
     result = await runtime.explore_display("多维展示报警数据")
     assert result == {"reportId": "report"}
-    assert [block["kind"] for block in reports.publish.call_args.args[2]] == ["line", "bar", "table"]
+    assert [block["kind"] for block in reports.publish.call_args.args[2]] == ["line", "bar", "table", "table"]
+    assert reports.publish.call_args.args[2][-1]["columns"] == ["name", "age", "status"]
     assert reports.publish.call_args.args[3] == "本报表展示每日变化趋势和报警类型分布。"
     assert len(scopes) == 1 and scopes[0].startswith("display-")
     calls = [call.args for call in runtime.consume.call_args_list]
     assert calls.count(("model", scopes[0])) == 3
     assert calls.count(("tool", scopes[0])) == 2
     assert all(call[1] != "parent" for call in calls)
-    assert [item["datasetId"] for item in runtime.display_plan["datasets"]] == ["daily", "types", "nullable"]
+    assert [item["datasetId"] for item in runtime.display_plan["datasets"]] == [
+        "daily",
+        "types",
+        "nullable",
+        "single",
+    ]
     assert runtime.display_reason == "先展示趋势，再展示分类。"
     tools = [
         {"function": {"name": name}}
@@ -1002,12 +1192,50 @@ async def test_display_explorer_uses_child_budget_and_returns_verified_plan():
         )
     ]
     assert {tool["function"]["name"] for tool in runtime.report_tools(tools)} == {
+        "explore_sql_batch",
+        "inspect_dataset",
         "publish_report",
         "request_clarification",
     }
 
 
-async def test_display_review_fallback_publishes_without_parent_retry(monkeypatch):
+async def test_display_explorer_reserves_a_turn_for_batch_correction(monkeypatch):
+    seen = {}
+
+    class Child:
+        def __init__(self, **kwargs):
+            seen["maxIters"] = kwargs["react_config"].max_iters
+            seen["systemPrompt"] = kwargs["system_prompt"]
+
+        async def reply(self, *_args, **_kwargs):
+            return SimpleNamespace(structured_output=None)
+
+    model = SimpleNamespace(client=SimpleNamespace(close=AsyncMock()))
+    runtime = Runtime(
+        Settings(_env_file=None, model_calls=30, tool_calls=40),
+        Mock(),
+        None,
+        Mock(),
+        {"id": "display-correction", "payload": json.dumps({"instruction": "多维展示"})},
+        Event(),
+    )
+    runtime.guard = Mock(return_value=({}, Policy()))
+    runtime.create_child_model = Mock(return_value=model)
+    monkeypatch.setattr("server.agent.display_explorer.Agent", Child)
+
+    result = await runtime.explore_display("多维展示")
+    assert result["message"] == "展示探索子 Agent未返回候选报表方案。"
+    assert seen["maxIters"] == 30
+    assert "可选文本筛选的 default 必须为 null" in seen["systemPrompt"]
+    assert ":name_filter" in seen["systemPrompt"] and "ship_name" not in seen["systemPrompt"]
+    assert "filters 键使用英文字母开头" in seen["systemPrompt"]
+    assert "`库名`.`表名`" in seen["systemPrompt"]
+    assert "resultUse=diagnostic" in seen["systemPrompt"]
+    assert "不写当前总数" in seen["systemPrompt"]
+    model.client.close.assert_awaited_once()
+
+
+async def test_display_review_returns_candidate_without_bypassing_review(monkeypatch):
     reports = Mock()
     reports.publish.return_value = {"reportId": "fallback-report"}
     runtime = Runtime(
@@ -1046,12 +1274,13 @@ async def test_display_review_fallback_publishes_without_parent_retry(monkeypatc
         )
     )
 
-    assert await runtime.explore_display("多维展示") == {"reportId": "fallback-report"}
+    result = await runtime.explore_display("多维展示")
+    assert "review" in result and result["candidate"]["blocks"][0]["title"] == "每日数据"
     runtime._review_presentation.assert_awaited_once()
-    reports.publish.assert_called_once()
+    reports.publish.assert_not_called()
 
 
-async def test_display_validation_failure_uses_fallback_without_parent_retry(monkeypatch):
+async def test_display_validation_failure_retains_candidate_for_repair(monkeypatch):
     reports = Mock()
     reports.publish.side_effect = [Failure("组件字段错误"), {"reportId": "fallback-report"}]
     runtime = Runtime(
@@ -1086,9 +1315,11 @@ async def test_display_validation_failure_uses_fallback_without_parent_retry(mon
         return_value=PresentationReview(approved=True, rationale="展示清楚。", issues=[])
     )
 
-    assert await runtime.explore_display("多维展示") == {"reportId": "fallback-report"}
+    result = await runtime.explore_display("多维展示")
+    assert result["message"] == "组件字段错误"
+    assert result["candidate"]["blocks"][0]["kind"] == "line"
     runtime._review_presentation.assert_awaited_once()
-    assert reports.publish.call_count == 2
+    assert reports.publish.call_count == 1
 
 
 async def test_display_plan_dispatches_directly_without_parent_agent(monkeypatch):
@@ -1097,9 +1328,9 @@ async def test_display_plan_dispatches_directly_without_parent_agent(monkeypatch
         "kind": "generate",
         "payload": json.dumps({"instruction": "生成多维报警报表"}),
     }
-    policy = Policy(policy_version="test", model_data_allowed=True)
+    policy = Policy(model_data_allowed=True)
     store = Mock()
-    store.db.side_effect = lambda *args: nullcontext(Mock())
+    store.db.side_effect = lambda *args, **kwargs: nullcontext(Mock())
     store.guard.return_value = (task, policy)
     runtime = Runtime(Settings(_env_file=None), store, None, None, task, Event())
     runtime.explore_display = AsyncMock(return_value={"reportId": "report"})
@@ -1115,7 +1346,7 @@ async def test_display_plan_dispatches_directly_without_parent_agent(monkeypatch
 
 async def test_open_display_exploration_keeps_high_parent_reasoning():
     runtime = Runtime(Settings(_env_file=None), Mock(), Mock(), None, {"id": "display-effort"}, Event())
-    runtime.guard = Mock(return_value=({}, Policy(policy_version="test")))
+    runtime.guard = Mock(return_value=({}, Policy()))
     runtime.query.metadata.return_value = {"tables": {}}
 
     await runtime.discover_metadata(explorationGoal="寻找互补展示维度")
@@ -1123,7 +1354,7 @@ async def test_open_display_exploration_keeps_high_parent_reasoning():
     assert runtime.query_effort == "high"
 
 
-@pytest.mark.parametrize(("scope", "effort"), [("display-test", "high"), ("review-test", "low")])
+@pytest.mark.parametrize(("scope", "effort"), [("display-test", "high"), ("review-test", "medium")])
 async def test_specialized_children_use_scoped_reasoning(scope, effort):
     efforts = []
 
@@ -1132,7 +1363,7 @@ async def test_specialized_children_use_scoped_reasoning(scope, effort):
             efforts.append(json.loads(request.content)["reasoning_effort"])
             return super().respond(request)
 
-    runtime = Runtime(Settings(_env_file=None, adaptive_reasoning=True), Mock(), None, None, {"id": scope}, Event())
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": scope}, Event())
     runtime.consume = Mock(return_value=1)
     model = Model(["完成"], runtime, scope)
     tools = [{"type": "function", "function": {"name": "read_table_details", "parameters": {"type": "object"}}}]
@@ -1166,11 +1397,11 @@ async def test_parent_tool_filter_applies_after_agentscope_shrinks_tool_list():
     finally:
         await model.client.close()
 
-    assert offered == [{"publish_report", "request_clarification"}]
+    assert offered == [{"trial_report_sql", "publish_report", "request_clarification"}]
 
 
 async def test_child_model_creation_failure_stays_isolated():
-    policy = Policy(policy_version="1", tables={})
+    policy = Policy(tables={})
     runtime = Runtime(
         Settings(_env_file=None),
         Mock(),
@@ -1228,6 +1459,13 @@ async def test_failed_display_plan_uses_verified_datasets_without_parent_reexplo
                 "returnedRows": 2,
                 "truncated": False,
             },
+            "single": {
+                "datasetId": "single",
+                "columns": {"name": "string", "age": "integer", "status": "string"},
+                "rows": [{"name": "设备A", "age": 3, "status": "正常"}],
+                "returnedRows": 1,
+                "truncated": False,
+            },
         }
     )
     runtime.probes.update(
@@ -1235,6 +1473,7 @@ async def test_failed_display_plan_uses_verified_datasets_without_parent_reexplo
             "metrics": {"question": "核心指标"},
             "trend": {"question": "每日趋势"},
             "details": {"question": "最近明细"},
+            "single": {"question": "设备概况"},
         }
     )
 
@@ -1245,13 +1484,29 @@ async def test_failed_display_plan_uses_verified_datasets_without_parent_reexplo
     result = await runtime.explore_display("多维展示")
 
     assert result == {"reportId": "fallback-report"}
-    assert [block["kind"] for block in reports.publish.call_args.args[2]] == ["metric", "line", "table"]
-    assert [block["kind"] for block in runtime.display_plan["blocks"]] == ["metric", "line", "table"]
+    assert [block["kind"] for block in reports.publish.call_args.args[2]] == ["metric", "line", "table", "table"]
+    assert [block["kind"] for block in runtime.display_plan["blocks"]] == ["metric", "line", "table", "table"]
     assert not runtime.display_fallback_active
 
 
+def test_fallback_display_plan_keeps_all_validated_dimensions():
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "fallback-dimensions"}, Event())
+    for index in range(9):
+        dataset_id = f"dimension-{index}"
+        runtime.datasets[dataset_id] = {
+            "columns": {"category": "string", "total": "integer"},
+            "returnedRows": 2,
+        }
+        runtime.probes[dataset_id] = {"question": f"维度{index}"}
+
+    plan = runtime._fallback_display_plan()
+
+    assert len(plan["blocks"]) == 9
+    assert {block["datasetId"] for block in plan["blocks"]} == set(runtime.datasets)
+
+
 async def test_dataset_inspection_and_final_presentation_review():
-    policy = Policy(policy_version="1", tables={})
+    policy = Policy(tables={})
     reports = Mock()
     reports.publish.return_value = {"reportId": "r"}
     runtime = Runtime(
@@ -1308,7 +1563,7 @@ async def test_dataset_inspection_and_final_presentation_review():
     runtime.store.finish.assert_not_called()
     assert not runtime.cancelled.is_set()
     assert scopes == ["review-review"]
-    runtime.inspect_dataset.assert_awaited_once_with("daily", 0, 50)
+    assert runtime.inspect_dataset.await_count == 2
 
     reports.publish.reset_mock()
     runtime.create_child_model = lambda scope: ScriptedModel(
@@ -1320,8 +1575,8 @@ async def test_dataset_inspection_and_final_presentation_review():
                     "rationale": "表格不适合表达趋势，已一次性修正。",
                     "issues": [{"severity": "medium", "message": "每日变化应使用趋势图。", "block": 1}],
                     "correctedSummary": "本报表展示每日变化趋势。",
-                    "correctedBlocks": [
-                        {
+                    "blockUpdates": {
+                        "1": {
                             "kind": "line",
                             "datasetId": "daily",
                             "title": "每日趋势",
@@ -1329,7 +1584,7 @@ async def test_dataset_inspection_and_final_presentation_review():
                             "y": "total",
                             "seriesField": "date",
                         }
-                    ],
+                    },
                     "correctedColumnLabels": {"date": "日期", "total": "数量"},
                 },
             ),
@@ -1416,8 +1671,14 @@ async def test_revision_rebinds_shared_data_and_updates_only_visible_filters():
         queryVersion=3,
         columns={"category": "string", "total": "integer"},
         parameters={"old": None, "internal": None},
+        filters={name: {"type": "string"} for name in ("old", "internal")},
     )
-    new = dict(base, datasetId="new", parameters={"region": None, "internal": None})
+    new = dict(
+        base,
+        datasetId="new",
+        parameters={"region": None, "internal": None},
+        filters={name: {"type": "string"} for name in ("region", "internal")},
+    )
     runtime.datasets = {"base": base, "new": new}
     runtime.original = dict(
         dataset=base,
@@ -1444,15 +1705,15 @@ async def test_revision_rebinds_shared_data_and_updates_only_visible_filters():
 
 
 @pytest.mark.parametrize(
-    ("enabled", "kind", "multiple", "expected"),
+    ("kind", "multiple", "expected"),
     [
-        (True, "generate", False, [None, "none", None]),
-        (False, "generate", False, [None, None, None]),
-        (True, "generate", True, [None, None, None]),
-        (True, "revision", False, [None, None, None]),
+        ("generate", False, ["low", "none", "none"]),
+        ("generate", True, ["low", "medium", "medium"]),
+        ("revision", False, ["low", "none", "none"]),
+        ("revision", True, ["low", "medium", "medium"]),
     ],
 )
-async def test_fast_reasoning_only_on_first_single_query_request(enabled, kind, multiple, expected):
+async def test_reasoning_is_selected_automatically_with_default_settings(kind, multiple, expected):
     efforts = []
 
     class Model(ScriptedModel):
@@ -1460,9 +1721,7 @@ async def test_fast_reasoning_only_on_first_single_query_request(enabled, kind, 
             efforts.append(json.loads(request.content).get("reasoning_effort"))
             return super().respond(request)
 
-    runtime = Runtime(
-        Settings(_env_file=None, fast_single_query=enabled), Mock(), None, None, {"id": "probe", "kind": kind}, Event()
-    )
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "probe", "kind": kind}, Event())
     runtime.consume = Mock(return_value=1)
     runtime.model_progress = Mock()
     model = Model(["ok"] * 3, runtime)
@@ -1492,12 +1751,12 @@ async def test_report_effort_follows_agent_choices_and_tool_corrections(kind):
                 assert result["role"] == "tool" and "summary" in result["content"] and "unexpected" in result["content"]
             return super().respond(request)
 
-    settings = Settings(_env_file=None, adaptive_reasoning=True, fast_single_query=True)
+    settings = Settings(_env_file=None)
     runtime = Runtime(settings, Mock(), Mock(), None, {"id": "effort", "kind": kind}, Event())
     if kind == "revision":
         runtime.datasets["existing"] = {}
     runtime.consume = Mock(return_value=1)
-    runtime.guard = Mock(return_value=({}, Policy(policy_version="test")))
+    runtime.guard = Mock(return_value=({}, Policy()))
     runtime.query.metadata.return_value = {"tables": {}}
     model = Model(
         [
@@ -1537,7 +1796,7 @@ async def test_exploration_keeps_query_and_publish_tools_near_budget():
             }
             return super().respond(request)
 
-    runtime = Runtime(Settings(_env_file=None, adaptive_reasoning=True), Mock(), None, None, {"id": "t"}, Event())
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "t"}, Event())
     runtime.discovered = True
     runtime.exploration_goal = "验证地区分布"
     runtime.datasets["d"] = {"columns": {"region": "string"}}
@@ -1564,7 +1823,7 @@ async def test_clipped_exploration_turn_retries_without_extended_reasoning():
             result["usage"]["completion_tokens"] = self.runtime.settings.output_tokens if self.calls == 1 else 10
             return httpx.Response(200, json=result)
 
-    runtime = Runtime(Settings(_env_file=None, adaptive_reasoning=True), Mock(), None, None, {"id": "t"}, Event())
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "t"}, Event())
     runtime.discovered, runtime.query_effort, runtime.exploration_goal = True, "high", "分析分布"
     runtime.datasets["d"], runtime.probes["d"] = {"columns": {}}, {"question": "规模"}
     runtime.consume = Mock(return_value=2)
@@ -1581,6 +1840,38 @@ async def test_clipped_exploration_turn_retries_without_extended_reasoning():
         await model.client.close()
 
 
+@pytest.mark.parametrize(
+    ("scope", "output_tokens", "next_effort"),
+    [("parent", 2048, "none"), ("display-test", 4096, "none"), ("display-test", 3000, "high")],
+)
+async def test_clipped_agent_turn_retries_without_extended_reasoning(scope, output_tokens, next_effort):
+    efforts = []
+
+    class Model(ScriptedModel):
+        def respond(self, request):
+            efforts.append(json.loads(request.content)["reasoning_effort"])
+            result = super().respond(request).json()
+            result["usage"]["completion_tokens"] = output_tokens if self.calls == 1 else 10
+            return httpx.Response(200, json=result)
+
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "t"}, Event())
+    runtime.discovered, runtime.query_effort = True, "high"
+    runtime.consume = Mock(return_value=2)
+    model = Model(["ok"] * 3, runtime, scope)
+    if scope.startswith("display-"):
+        model.parameters.max_tokens = 4096
+    tools = [
+        {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+        for name in ("trial_report_sql", "publish_query_report", "publish_report")
+    ]
+    try:
+        for _ in range(3):
+            await model([UserMsg(name="user", content="生成大屏")], tools=tools)
+        assert efforts == ["high", next_effort, "high"]
+    finally:
+        await model.client.close()
+
+
 async def test_evidence_review_can_request_more_data_or_finish():
     offers = []
 
@@ -1590,7 +1881,7 @@ async def test_evidence_review_can_request_more_data_or_finish():
             offers.append(({t["function"]["name"] for t in payload["tools"]}, payload["reasoning_effort"]))
             return super().respond(request)
 
-    runtime = Runtime(Settings(_env_file=None, adaptive_reasoning=True), Mock(), None, None, {"id": "t"}, Event())
+    runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "t"}, Event())
     runtime.discovered, runtime.query_effort, runtime.exploration_goal = True, "high", "分析分布"
     for i in range(6):
         runtime.datasets[i] = {"columns": {}}
@@ -1723,7 +2014,8 @@ async def test_configured_model_reaches_explicit_endpoint_with_optional_key(key,
         assert model.parameters.parallel_tool_calls is False
         assert plan_model.parameters.parallel_tool_calls is True
         assert model.parameters.max_tokens == runtime.settings.output_tokens
-        assert display_model.parameters.max_tokens == review_model.parameters.max_tokens == 4096
+        assert display_model.parameters.max_tokens == 4096
+        assert review_model.parameters.max_tokens == 8192
         response = await model([UserMsg(name="user", content="统计")])
         assert "已建立响应流" in caplog.text and "firstChunkMs=" not in caplog.text
         chunks = [chunk async for chunk in response]
@@ -1835,8 +2127,8 @@ def test_terminal_tool_stream_closes_cleanly_without_another_model_call(plain_re
         )
         task = dict(id="trial", status="running", kind="generate", payload='{"instruction":"分析告警"}')
         db, store = Mock(), Mock()
-        store.guard.return_value = (task, Policy(policy_version="test", model_data_allowed=True))
-        store.db.side_effect = lambda *args: nullcontext(db)
+        store.guard.return_value = (task, Policy(model_data_allowed=True))
+        store.db.side_effect = lambda *args, **kwargs: nullcontext(db)
         store.event.side_effect = lambda db, task_id, status, *args, **kwargs: task.update(status=status)
         db.exec_driver_sql.return_value.scalar_one.side_effect = lambda: task["status"]
         runtime = Runtime(Settings(_env_file=None), store, None, None, task, Event(), model)

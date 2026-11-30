@@ -49,7 +49,6 @@ def mysql_env(request):
     parsed = make_url(url)
     policy_path = tmp_path / "policy.json"
     policy = {
-        "policy_version": "1",
         "tables": {a: {"orders": ["id", "customer_id", "amount"]}, b: {"customers": ["id", "name"]}},
         "table_families": {a: {"track_list": "*"}},
         "download": True,

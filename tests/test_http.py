@@ -4,11 +4,12 @@ import sqlite3
 from contextlib import closing, contextmanager
 from threading import Event, Lock
 from types import SimpleNamespace
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from server.api.app import create_app
 from server.config import Failure, Policy, Settings
@@ -16,11 +17,119 @@ from server.security.auth import authenticate
 from server.tasks.store import Store, script_paths
 
 
+def test_store_separates_autocommit_transactions_and_scheduler_lock():
+    calls = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execution_options(self, **options):
+            calls.append(("options", options))
+            return self
+
+        def exec_driver_sql(self, statement):
+            calls.append(("sql", statement))
+
+    class Engine:
+        def connect(self):
+            calls.append("connect")
+            return Connection()
+
+        def begin(self):
+            calls.append("begin")
+            return Connection()
+
+    store = Store.__new__(Store)
+    store.engine = Engine()
+    with store.db():
+        pass
+    with store.db(True):
+        pass
+    with store.db(scheduler=True):
+        pass
+
+    assert calls == [
+        "connect",
+        ("options", {"isolation_level": "AUTOCOMMIT"}),
+        "begin",
+        "begin",
+        ("sql", "INSERT INTO scheduler(id) VALUES(1) ON DUPLICATE KEY UPDATE id=1"),
+    ]
+
+
+def test_internal_correction_details_are_not_serialized_to_http():
+    app = create_app(Settings(_env_file=None), Mock())
+
+    @app.get("/test-correction-error")
+    async def fail():
+        raise Failure(
+            "查询失败", details={"executedSql": "SELECT private_value", "boundParameters": {"name": "内部参数"}}
+        )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/test-correction-error")
+    assert response.status_code == 400
+    assert response.json() == {"code": 400, "message": "查询失败", "data": None}
+
+
+def test_claim_surfaces_commit_error_without_recovering_or_retrying():
+    queued = {"id": "claimed", "kind": "generate", "created": 1}
+    db = Mock()
+    db.exec_driver_sql.return_value.scalar.return_value = 1
+    db.exec_driver_sql.return_value.scalar_one.return_value = 2
+    db.exec_driver_sql.return_value.mappings.return_value.one.return_value = queued
+    error = OperationalError(None, None, RuntimeError(4012, "Transaction result is unknown"))
+
+    @contextmanager
+    def connection(*, scheduler=False):
+        yield db
+        if scheduler:
+            raise error
+
+    store = Store.__new__(Store)
+    store.settings = SimpleNamespace(lease_seconds=30)
+    store.db = Mock(side_effect=connection)
+    store.maintain = Mock()
+    store.sync_queue = Mock(return_value="claimed")
+    store.event = Mock()
+
+    with pytest.raises(OperationalError) as raised:
+        store.claim("worker")
+    assert raised.value is error
+    assert store.db.call_count == 2
+    updates = [call for call in db.exec_driver_sql.call_args_list if call.args[0].startswith("UPDATE tasks")]
+    assert len(updates) == 1
+    assert not any("WHERE worker=%s" in call.args[0] for call in db.exec_driver_sql.call_args_list)
+
+
+def test_idle_worker_checks_state_without_opening_transactions():
+    store = Store.__new__(Store)
+    store.settings = Settings(_env_file=None)
+    db = Mock()
+    db.exec_driver_sql.return_value.scalar.return_value = None
+    db.exec_driver_sql.return_value.mappings.return_value.first.return_value = None
+
+    @contextmanager
+    def connect(*args, **kwargs):
+        assert not args and not kwargs
+        yield db
+
+    store.db = connect
+    assert store.claim("idle-worker") is None
+    assert all(call.args[0].startswith("SELECT") for call in db.exec_driver_sql.call_args_list)
+
+
 def test_validation_and_error_envelope_never_echo_input():
     app = create_app(Settings(_env_file=None), store=object())
     app.dependency_overrides[authenticate] = lambda: (
         "user",
-        Policy(tables={}, policy_version="1"),
+        Policy(
+            tables={},
+        ),
     )
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.post(
@@ -79,7 +188,7 @@ def test_report_without_filters_executes_saved_sql_for_every_read(tmp_path):
     )
     definition = dict(dataset=dataset, blocks=[{"kind": "table"}])
     store.report_snapshot = lambda *args, version: {"version": 2, "definition": json.dumps(definition)}
-    policy = Policy(policy_version="1", tables={"main": {"visits": ["port"]}}, download=True)
+    policy = Policy(tables={"main": {"visits": ["port"]}}, download=True)
     business = tmp_path / "ports.db"
     with closing(sqlite3.connect(business)) as db, db:
         db.execute("CREATE TABLE visits(port TEXT)")
@@ -168,7 +277,7 @@ def test_live_report_queries_multiple_datasets_in_parallel(tmp_path):
         summary="本报表展示港口和船型明细。",
     )
     store.report_snapshot = lambda *args, version: {"version": 1, "definition": json.dumps(definition)}
-    policy = Policy(policy_version="1", tables={"main": {"visits": ["port", "kind"]}})
+    policy = Policy(tables={"main": {"visits": ["port", "kind"]}})
     lock, both = Lock(), Event()
     failure_mode = False
     second_started, stopped = Event(), Event()
@@ -250,7 +359,7 @@ def test_live_report_limits_dataset_query_concurrency_to_twenty(tmp_path):
         summary="本报表展示多组业务数据。",
     )
     store.report_snapshot = lambda *args, version: {"version": 1, "definition": json.dumps(definition)}
-    policy = Policy(policy_version="1", tables={"main": {"visits": ["value"]}})
+    policy = Policy(tables={"main": {"visits": ["value"]}})
     lock, release = Lock(), Event()
     active = peak = 0
 
@@ -286,10 +395,12 @@ def test_live_report_limits_dataset_query_concurrency_to_twenty(tmp_path):
     assert list(result["datasets"]) == list(datasets)
 
 
-def test_filter_choices_uses_saved_query_and_search_binding(monkeypatch):
+def test_filter_choices_uses_saved_query_and_search_binding_without_frequency_limit():
     from server.query.policy import validate
 
-    policy = Policy(tables={"biz": {"ports": ["id", "name"]}}, policy_version="1")
+    policy = Policy(
+        tables={"biz": {"ports": ["id", "name"]}},
+    )
     saved = {"sql": "SELECT id AS value, name AS label FROM biz.ports WHERE id >= :min_id", "parameters": {"min_id": 1}}
     dataset = dict(datasetId="k", filterLabels={"port": "港区"}, filterSources={"port": saved})
 
@@ -312,19 +423,19 @@ def test_filter_choices_uses_saved_query_and_search_binding(monkeypatch):
     store = SimpleNamespace(report_snapshot=snapshot)
     app = create_app(Settings(_env_file=None), store=store)
     app.dependency_overrides[authenticate] = lambda: ("alice", policy)
-    monkeypatch.setattr("server.api.app.rate_limit", lambda *args, **kwargs: None)
     with TestClient(app) as client:
         app.state.choice_query = SimpleNamespace(execute=execute, engine=SimpleNamespace(dispose=lambda: None))
         url = "/api/reports/r/filter-choices?v=3&datasetId=k"
-        result = client.get(url, params={"v": 3, "datasetId": "k", "parameter": "port", "search": "西"})
-        assert result.json() == {"code": 200, "message": "查询成功", "rows": [{"value": 12, "label": "西港"}]}
+        for _ in range(125):
+            result = client.get(url, params={"v": 3, "datasetId": "k", "parameter": "port", "search": "西"})
+            assert result.json() == {"code": 200, "message": "查询成功", "rows": [{"value": 12, "label": "西港"}]}
         assert len(client.get(url + "&parameter=port").json()["rows"]) == 75
         assert client.get(url + "&parameter=unknown").status_code == 404
         assert client.get(url + "&parameter=port&search=" + "x" * 101).status_code == 400
 
 
 def test_identity_accepts_user_id_from_remote_proxy():
-    policy = Policy(policy_version="1")
+    policy = Policy()
     app = create_app(SimpleNamespace(policy=lambda: policy), store=object())
     with TestClient(app, client=("192.168.0.99", 49412), raise_server_exceptions=False) as client:
         assert client.post("/api/login", json={}).status_code == 404
@@ -343,7 +454,7 @@ def test_identity_accepts_user_id_from_remote_proxy():
 
 
 def test_local_proxy_requires_user_id_header():
-    settings = SimpleNamespace(policy=lambda: Policy(policy_version="1"))
+    settings = SimpleNamespace(policy=lambda: Policy())
     app = create_app(settings, store=object())
     with TestClient(app, client=("127.0.0.1", 39000)) as client:
         assert client.get("/api/identity").status_code == 401
@@ -361,8 +472,7 @@ def test_proxied_writes_accept_gateway_origin(monkeypatch):
         move_report=lambda *args: moved.append(args),
         remove_category=lambda *args: deleted.append(args),
     )
-    monkeypatch.setattr("server.api.app.rate_limit", lambda *_: None)
-    policy = Policy(policy_version="1")
+    policy = Policy()
     settings = SimpleNamespace(policy=lambda: policy)
     category_id = "a" * 32
     body = {"instruction": "统计", "categoryId": category_id, "idempotencyKey": "gateway-test"}
@@ -390,7 +500,7 @@ def test_server_failures_return_500(error):
         raise error
 
     store = SimpleNamespace(move_report=unavailable)
-    settings = SimpleNamespace(policy=lambda: Policy(policy_version="1"))
+    settings = SimpleNamespace(policy=lambda: Policy())
     with TestClient(create_app(settings, store=store), raise_server_exceptions=False) as client:
         response = client.put("/api/reports/demo/category", headers={"user_id": "alice"}, json={"categoryId": "a" * 32})
     assert response.status_code == response.json()["code"] == 500
@@ -398,7 +508,7 @@ def test_server_failures_return_500(error):
 
 
 def test_delete_report_uses_identity_and_returns_empty_success():
-    policy = Policy(policy_version="1")
+    policy = Policy()
     deleted = []
     store = SimpleNamespace(remove_report=lambda *args: deleted.append(args))
     settings = SimpleNamespace(policy=lambda: policy)
@@ -415,7 +525,7 @@ def test_script_paths_finds_only_valid_nested_script_references():
 
 
 def test_active_report_tasks_can_be_discovered_without_a_task_id():
-    policy = Policy(policy_version="1")
+    policy = Policy()
     queries = []
     row = dict(
         taskId="queued-task",
@@ -441,10 +551,8 @@ def test_active_report_tasks_can_be_discovered_without_a_task_id():
     assert queries == [("alice", policy)]
 
 
-def test_report_creation_returns_the_server_session_id(monkeypatch):
-    from server.api import app as api
-
-    policy = Policy(policy_version="1")
+def test_report_creation_returns_the_server_session_id():
+    policy = Policy()
     payload = dict(instruction="统计", categoryId="a" * 32)
     snapshot = dict(
         taskId="server-task", sessionId="server-session", status="queued", createdAt=0, history=[{"phaseStartedAt": 60}]
@@ -455,7 +563,6 @@ def test_report_creation_returns_the_server_session_id(monkeypatch):
         submitted.append((owner, current_policy, kind, body, idem))
         return snapshot["taskId"]
 
-    monkeypatch.setattr(api, "rate_limit", lambda *_: None)
     store = SimpleNamespace(submit=submit, task=lambda *_: snapshot)
     app = create_app(SimpleNamespace(policy=lambda: policy, time_zone=ZoneInfo("UTC")), store=store)
     with TestClient(app) as client:
@@ -472,9 +579,66 @@ def test_report_creation_returns_the_server_session_id(monkeypatch):
     assert submitted == [("alice", policy, "generate", payload, "abcdefgh")]
 
 
+@pytest.mark.parametrize("kind", ["generate", "revision"])
+def test_task_submission_has_no_request_frequency_limit(kind):
+    snapshot = {"taskId": "t", "sessionId": "s", "status": "queued"}
+    store = SimpleNamespace(submit=Mock(return_value="t"), task=lambda *_: snapshot)
+    url = "/api/report-tasks" if kind == "generate" else "/api/reports/" + "b" * 32 + "/revisions"
+    payload = {"instruction": "统计", **({"categoryId": "a" * 32} if kind == "generate" else {"baseVersion": 1})}
+    with TestClient(create_app(Settings(_env_file=None), store=store)) as client:
+        for index in range(25):
+            response = client.post(
+                url, headers={"user_id": "alice"}, json=dict(payload, idempotencyKey=f"request-{index:02}")
+            )
+            assert response.status_code == response.json()["code"] == 200
+    assert store.submit.call_count == 25
+    assert all(call.args[2] == kind for call in store.submit.call_args_list)
+
+
+async def test_same_user_can_open_five_sse_connections_without_database_registration():
+    snapshot = dict(taskId="t", sessionId="s", status="completed", eventId=1, result={"reportId": "r", "version": 1})
+    app = create_app(Settings(_env_file=None))
+    app.state.store = SimpleNamespace(task=lambda *_: snapshot)
+    opened, snapshots = [], []
+    all_open = asyncio.Event()
+    scope = dict(
+        type="http",
+        asgi={"version": "3.0", "spec_version": "2.4"},
+        http_version="1.1",
+        method="GET",
+        scheme="http",
+        path="/api/report-tasks/t/events",
+        query_string=b"eventVersion=2",
+        root_path="",
+        headers=[(b"user_id", b"alice")],
+        client=("testclient", 1),
+        server=("test", 80),
+    )
+
+    async def request():
+        received = asyncio.Queue()
+        received.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                opened.append(message["status"])
+                if len(opened) == 5:
+                    all_open.set()
+            if message["type"] == "http.response.body" and message.get("body"):
+                await all_open.wait()
+                snapshots.append(message["body"])
+
+        await app(dict(scope), received.get, send)
+
+    await asyncio.wait_for(asyncio.gather(*(request() for _ in range(5))), timeout=3)
+    assert opened == [200] * 5
+    assert len(snapshots) == 5 and all(b"event: snapshot" in body for body in snapshots)
+
+
 @pytest.mark.parametrize("mode", ["live", "snapshot", "resume_after_completion"])
 @pytest.mark.parametrize("event_version", [1, 2])
 async def test_report_sse_delivers_conversation_and_published_version(mode, event_version):
+    connections = []
     sent_question = Event()
     if mode != "live":
         sent_question.set()
@@ -556,16 +720,16 @@ async def test_report_sse_delivers_conversation_and_published_version(mode, even
             return state
 
         def report_snapshot(self, report_id, owner, policy, *, version=None):
-            report_reads.append((report_id, owner, policy.policy_version, version))
+            report_reads.append((report_id, owner, version))
             return {"version": 2, "definition": json.dumps(definition)}
 
         @contextmanager
-        def db(self, write=False):
+        def db(self, write=False, *, scheduler=False):
+            connections.append((write, scheduler))
             yield self
 
         def exec_driver_sql(self, sql, params):
-            if sql.startswith("SELECT COUNT"):
-                return SimpleNamespace(scalar_one=lambda: 0)
+            assert sql.startswith("SELECT seq")
             if sql.startswith("SELECT seq"):
                 available = [queued, waiting, resumed, completed] if sent_question.is_set() else [queued, waiting]
                 if event_version == 2:
@@ -577,7 +741,7 @@ async def test_report_sse_delivers_conversation_and_published_version(mode, even
                 ]
                 return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: rows))
 
-    policy = Policy(policy_version="1")
+    policy = Policy()
     app = create_app(SimpleNamespace(policy=lambda: policy))
     app.state.store = Store()
     app.state.choice_query = SimpleNamespace(execute=lambda *_: fresh)
@@ -615,6 +779,7 @@ async def test_report_sse_delivers_conversation_and_published_version(mode, even
             sent_question.set()
 
     await asyncio.wait_for(app(scope, received.get, send), timeout=5)
+    assert all(not write and not scheduler for write, scheduler in connections)
     data = [json.loads(frame["data"])["data"] for frame in frames]
     assert {item["sessionId"] for item in data} == {"server-session"}
     if mode == "live":
@@ -633,7 +798,7 @@ async def test_report_sse_delivers_conversation_and_published_version(mode, even
         else:
             assert len(frames) == 1
         return
-    assert report_reads == [("report", "alice", "1", 2)]
+    assert report_reads == [("report", "alice", 2)]
     assert [item["report"] for item in data if "report" in item] == [snapshot]
     assert all("html" not in item for item in data)
     assert [item["reportUrl"] for item in data if "reportUrl" in item] == ["/reports/report?v=2"]

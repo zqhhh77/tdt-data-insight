@@ -16,11 +16,11 @@
 
 业务库配置 `TDT_MYSQL_URL`，使用仅有获准库表 SELECT 权限的账号；平台库配置 `TDT_PLATFORM_MYSQL_URL`，使用单独读写账号。业务多个 db 必须在同一 MySQL 实例内，连接串默认库不代表授权范围。平台库可以在另一实例。要求 MySQL 8.0/8.4，不默认兼容 MariaDB 的执行超时语法。
 
-平台库应预先创建，初次 `init-db` 执行 `migrations/001.sql` 创建平台表。`versions.definition` 保存版本的上下文、布局、筛选定义和生成时的数据。主查询和下拉候选的 SQL 或历史 Python 脚本保存在 `TDT_REPORT_DIR/scripts/`，通过 `scriptPath` 引用，读取时校验内容哈希。备份和恢复应使用平台库与脚本目录的一致快照。
+平台库应预先创建。全新初始化时由数据库管理员直接执行 `migrations/001.sql` 创建最终表结构，不需要先运行旧版迁移。`versions.definition` 保存版本的上下文、布局、筛选定义和生成时的数据。主查询和下拉候选的 SQL 或历史 Python 脚本保存在 `TDT_REPORT_DIR/scripts/`，通过 `scriptPath` 引用，读取时校验内容哈希。备份和恢复应使用平台库与脚本目录的一致快照。
 
 从旧表结构升级时，先停止旧版 API 和 Worker，使用具有平台库 DDL 权限的账号运行 `uv run --locked python -m server.manage init-db`，然后启动新版 API 和 Worker。迁移保留编辑版本，缺少分类的旧报表归入对应账号的「未分类」。首次增加发布字段时，已有报表默认未发布，用户确认后才进入已发布列表。重复运行会保留已保存的名称、简介和发布版本。
 
-数据库 URL 中密码用 URL 编码。远程数据库按环境配置 TLS（PyMySQL 支持 ssl_ca/ssl_cert/ssl_key URL 参数）；凭据从受控环境变量或仅服务账号可读的 `.env` 注入，禁止写进镜像或 Skill。修改授权采用原子替换 `config.local.json`，各 API/Worker 必须读取相同配置，避免不同实例权限漂移。
+数据库 URL 中密码用 URL 编码。远程数据库按环境配置 TLS（PyMySQL 支持 ssl_ca/ssl_cert/ssl_key URL 参数）；凭据从受控环境变量或仅服务账号可读的 `.env` 注入，禁止写进镜像或 Skill。修改授权采用原子替换 `config.local.json`，各 API/Worker 必须读取相同配置，避免不同实例权限漂移。配置变化不会隐藏已有任务或报表；保存的查询每次执行时仍按当前库表和字段白名单校验。
 
 按月分表不需要在策略中逐月列出。`table_families` 按“库名 → 固定前缀 → 字段规则”配置。主要业务表可写 `"tracking": {"track_list": "*"}`，服务端从 `information_schema.COLUMNS` 自动发现当前只读账号可见的全部字段；需要列级限制时再写显式字段数组，例如 `"track_list": ["id", "recorded_at", "longitude", "latitude"]`。服务端只展开严格符合 `track_listYYYYMM` 的实际表，YYYYMM 的月份只允许 01-12；`track_list202409_backup`、`track_list202413` 和其他库不会被放行。显式字段模式下，新增月份缺少配置字段会拒绝整个表族；`"*"` 模式会按每张月表的实际字段分别授权，跨月查询某字段时仍要求该字段在对应月份表存在。精确 `tables` 规则同样支持 `"*"`，并在同名表上优先。
 
@@ -43,9 +43,7 @@ uv run --locked --no-dev python -m server.tasks.worker
 
 显式配置 `TDT_MODEL_BASE_URL` 后，无鉴权的兼容服务允许 `TDT_MODEL_API_KEY` 留空。默认供应商需要有效的 Key。Worker 使用流式 Chat Completions 接收模型增量，模型连接仍有 60 秒的网络超时。前端从任务 SSE 接收进度、对话和报表。任务结束后关闭该任务的模型 HTTP 客户端。
 
-设置 `TDT_ADAPTIVE_REASONING=true` 并重启 Worker 后，Agent 逐轮选择 `reasoning_effort`，适用于新建和修订报表。需求判断用 `low`。读取授权结构后，普通单查询用 `none`，多数据集用 `medium`，Agent 也可在读取结构时按业务口径指定档位。一次工具纠错用 `medium`（已选 `high` 则保留），连续纠错用 `high`，工具成功后恢复任务档位。按任务 ID 查看 Worker 日志的 `reasoningEffort`、`lastTool` 和 `lastToolState`。
-
-自动选档关闭时，可用 `TDT_FAST_SINGLE_QUERY=true` 让新建报表首次准备单查询时使用 `none`，其余轮次使用服务端默认设置。
+程序内置按任务阶段和纠错状态逐轮选择 `reasoning_effort`，无需配置开关，模型接口需支持 `none`、`low`、`medium`、`high`。新建和修订报表均适用：需求判断用 `low`；读取授权结构后，普通单查询用 `none`，多数据集用 `medium`，Agent 也可在读取结构时按业务口径指定档位。主 Agent 一次工具纠错用 `medium`（已选 `high` 则保留），连续纠错用 `high`，工具成功后恢复任务档位。展示子 Agent 探索和纠错用 `high`，结果就绪后用 `none` 收尾；最终审阅用 `medium`。输出截断后的恢复请求使用 `none`，为完整工具参数留出输出空间。字段说明生成脚本使用 `none`。按任务 ID 查看 Worker 日志的 `reasoningEffort`、`lastTool` 和 `lastToolState`。
 
 API 与 Worker 是两个独立常驻进程。多 Worker 的 `TDT_MAX_ACTIVE` 是共享平台库上的全局活跃任务上限。每个 API 进程也会建立业务连接池处理实时取数和候选查询，需按 API 和 Worker 进程总数核算数据库连接。
 
@@ -101,7 +99,7 @@ SSE 支持游标续接。`waiting_input` 期间保持连接，提交 `answer` �
 
 默认全局未完成任务 32 个，同时运行 2 个，每用户 4 个。模型请求默认 12 次、工具 24 次、单次输出 2048 Token，以部署配置为准。模型服务报告的 Token 用量仅供观测。SQL 执行 15 秒、排队 300 秒、等待补充 1800 秒。结果最多 1000 行、2 MB，生成时的页面 JSON 最多 8 MB。EXPLAIN 的 query_cost 超过 100000 时会拒绝查询。
 
-`config.local.json` 保存全局查询范围、下载权限和模型数据授权。任务按提交人的用户 ID 隔离。分类由已认证用户共享，报表在相同数据权限范围内共享。升级前备份平台库与报表目录，停止 API 和 Worker，然后执行 `python -m server.manage init-db`。迁移删除旧字段 `versions.html` 和 `versions.html_path`，保留 `definition` 及版本号，磁盘上的历史产物不会被清理。若历史版本缺少可执行的查询定义，展示时需重新生成。初始化需要平台库 DDL 权限和脚本目录写权限。
+`config.local.json` 保存全局查询范围、下载权限和模型数据授权。任务按提交人的用户 ID 隔离，分类和报表由已认证用户共享。全新平台库由数据库管理员执行 `migrations/001.sql`，脚本不包含 `scope` 配置指纹字段。若需要保留旧平台库数据，由数据库管理员单独制定迁移步骤。初始化需要建表、索引、外键和 `REFERENCES` 权限。
 
 取消首先记录请求，实际驱动退出前不宣称查询已停止；不授予 KILL/PROCESS 权限。进程被强制终止后由租约收敛。平台数据库不可用时无法持久化进度与失败状态，恢复后监督器处理过期任务，不自动无损续跑。
 
@@ -113,4 +111,4 @@ Worker 默认将 INFO 日志写到标准错误。在 Worker 终端或进程管�
 
 AgentScope 为 Apache-2.0；FastAPI/Pydantic/SQLAlchemy/SQLGlot 为 MIT；Jinja2 为 BSD-3-Clause；PyMySQL 为 MIT；uv 为 MIT/Apache-2.0。当前 Windows 生产环境的 102 个运行包元数据及许可文件清单见 [dependency-licenses.md](dependency-licenses.md)，分发时保留各包 LICENSE/NOTICE；Linux 镜像需针对最终选中的平台依赖复核。项目未复制 Wren/Vanna 源码，不默认运行外部 MCP；浏览器端绘图使用随服务分发的 Apache ECharts 6.0.0，许可与第三方声明位于 `report-templates/echarts-6.0.0/`，也随含图表的 HTML 快照分发。
 
-平台事件、数据集、历史版本及对应 HTML 文件会长期积累，需制定一致的数据保留、备份和清理周期。本期不自动删除历史业务报表或孤立文件；只清理过期限流与 SSE 连接记录。
+平台事件、数据集、历史版本及查询脚本会长期积累，需制定一致的数据保留、备份和清理周期。服务不会自动删除历史报表或孤立脚本。

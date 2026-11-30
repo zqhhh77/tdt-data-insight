@@ -16,7 +16,9 @@ def create_model(runtime, budget_scope="parent"):
     if not settings.model_name or not (key or settings.model_base_url):
         raise Failure("模型服务尚未配置", 503)
     output_tokens = settings.output_tokens
-    if budget_scope.startswith(("display-", "review-")):
+    if budget_scope.startswith("review-"):
+        output_tokens = max(output_tokens, 8192)
+    elif budget_scope.startswith("display-"):
         output_tokens = max(output_tokens, 4096)
     return BudgetedModel(
         runtime=runtime,
@@ -41,7 +43,6 @@ class BudgetedModel(OpenAIChatModel):
     def __init__(self, runtime, budget_scope="parent", **kwargs):
         self.runtime = runtime
         self.budget_scope = budget_scope
-        self.fast_query_attempted = False
         self.consecutive_corrections = 0
         self.output_limit_hit = False
         self.missing_tool_call = False
@@ -80,20 +81,39 @@ class BudgetedModel(OpenAIChatModel):
             tool_names = {t["function"]["name"] for t in tools}
         results = messages[-1].get_content_blocks("tool_result") if messages else []
         last = results[-1] if results else None
-        if self.budget_scope.startswith("display-") and self.runtime.settings.adaptive_reasoning:
+        clipped = self.output_limit_hit and (self.missing_tool_call or last and last.state == "error")
+        if clipped:
+            self.parameters = self.parameters.model_copy(
+                update={
+                    "max_tokens": min(self.parameters.max_tokens * 2, max(self.runtime.settings.output_tokens, 8192))
+                }
+            )
+        if clipped:
+            kwargs["reasoning_effort"] = "none"
+        elif self.budget_scope.startswith("display-"):
             # Keep schema/SQL exploration deep, then reserve the final turn for concise structured output.
-            finished_exploring = last and last.name in {
-                "explore_sql_batch",
-                "trial_report_sql",
-                "inspect_dataset",
-                "GenerateStructuredOutput",
-            }
+            correcting = (
+                getattr(self.runtime, "tool_corrections", {}).get(self.budget_scope, False)
+                or last
+                and last.state == "error"
+            )
+            finished_exploring = (
+                not correcting
+                and last
+                and last.name
+                in {
+                    "explore_sql_batch",
+                    "trial_report_sql",
+                    "inspect_dataset",
+                    "GenerateStructuredOutput",
+                }
+            )
             kwargs.setdefault("reasoning_effort", "none" if finished_exploring else "high")
-        elif self.budget_scope.startswith("plan-") and self.runtime.settings.adaptive_reasoning:
+        elif self.budget_scope.startswith("plan-"):
             kwargs.setdefault("reasoning_effort", "low")
-        elif self.budget_scope.startswith("review-") and self.runtime.settings.adaptive_reasoning:
-            kwargs.setdefault("reasoning_effort", "none" if last else "low")
-        elif "read_table_details" in tool_names and self.runtime.settings.adaptive_reasoning:
+        elif self.budget_scope.startswith("review-"):
+            kwargs.setdefault("reasoning_effort", "medium")
+        elif "read_table_details" in tool_names:
             kwargs.setdefault("reasoning_effort", "low")
         if self.budget_scope == "parent" and report_runtime:
             limit = self.runtime.settings.model_calls
@@ -112,35 +132,32 @@ class BudgetedModel(OpenAIChatModel):
                 and self.output_limit_hit
                 and (self.missing_tool_call or last and last.state == "error")
             )
-            if finishing and self.runtime.settings.adaptive_reasoning:
+            correcting = self.runtime.tool_needs_correction
+            if clipped:
+                kwargs["reasoning_effort"] = "none"
+            elif correcting:
+                kwargs["reasoning_effort"] = self._report_effort(last)
+            elif finishing:
                 kwargs["reasoning_effort"] = "none" if self.runtime.display_reason or retry_layout else "low"
             elif (
-                self.runtime.settings.adaptive_reasoning
-                and self.runtime.exploration_goal
+                self.runtime.exploration_goal
                 and self.runtime.probes
                 and (retry_layout or last and last.name == "publish_report")
             ):
                 # A clipped tool call needs room for its JSON in the next response.
                 kwargs["reasoning_effort"] = "none"
-            elif self.runtime.settings.adaptive_reasoning:
+            else:
                 kwargs.setdefault("reasoning_effort", self._report_effort(last))
-            elif (
-                self.runtime.settings.fast_single_query
-                and not self.fast_query_attempted
-                and self.runtime.task["kind"] == "generate"
-                and self.runtime.discovered
-                and not self.runtime.multiple_datasets
-                and not self.runtime.datasets
-            ):
-                # Once the schema is known, try the single-query turn without extended reasoning.
-                # A correction on the next turn uses the provider's normal reasoning settings.
-                kwargs.setdefault("reasoning_effort", "none")
-                self.fast_query_attempted = True
         started = time.monotonic()
         report_metrics = getattr(self.runtime, "model_metrics", None)
         if report_metrics:
             report_metrics(call=number, state="waiting", startedAt=time.time(), updatedAt=time.time())
-        fields = dict(call=number, model=model_name, reasoningEffort=kwargs.get("reasoning_effort", "default"))
+        fields = dict(
+            call=number,
+            model=model_name,
+            reasoningEffort=kwargs.get("reasoning_effort", "default"),
+            maxTokens=self.parameters.max_tokens,
+        )
         if last:
             fields.update(lastTool=last.name if last.name in tool_names else "unknown", lastToolState=last.state)
         with operation("模型请求", **fields) as info:
@@ -160,7 +177,7 @@ class BudgetedModel(OpenAIChatModel):
                 self.missing_tool_call = not any(block.type == "tool_call" for block in response.content)
                 if response.usage:
                     info.update(inputTokens=response.usage.input_tokens, outputTokens=response.usage.output_tokens)
-                    self.output_limit_hit = response.usage.output_tokens >= self.runtime.settings.output_tokens
+                    self.output_limit_hit = response.usage.output_tokens >= self.parameters.max_tokens
                     if report_metrics:
                         elapsed = max(time.monotonic() - started, 0.001)
                         report_metrics(
@@ -201,7 +218,7 @@ class BudgetedModel(OpenAIChatModel):
                                 info.update(
                                     inputTokens=chunk.usage.input_tokens, outputTokens=chunk.usage.output_tokens
                                 )
-                                self.output_limit_hit = chunk.usage.output_tokens >= self.runtime.settings.output_tokens
+                                self.output_limit_hit = chunk.usage.output_tokens >= self.parameters.max_tokens
                                 if report_metrics:
                                     elapsed = max(time.monotonic() - (first_chunk_at or started), 0.001)
                                     report_metrics(

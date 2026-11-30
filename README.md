@@ -15,7 +15,7 @@ server/
   contracts/           严格请求模型和声明式图表协议
   query/               MySQL 方言 AST、跨库授权、受限只读执行
   reports/             查询解析、组件校验、版本化 JSON 快照和发布
-  security/            可信代理用户 ID、同源检查、限流
+  security/            宿主用户 ID 校验
   tasks/               MySQL 持久化队列、Worker、取消及租约
   config.py            环境变量和管理员权限配置
   database.py          独立 MySQL 连接池

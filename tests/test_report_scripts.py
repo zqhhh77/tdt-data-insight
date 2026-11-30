@@ -13,7 +13,9 @@ from server.reports.refresh import filter_choices, refresh_options, refresh_para
 from server.reports.scripts import build_query, execute_script, sample_trials, script_definition
 from server.tasks.store import Store
 
-POLICY = Policy(tables={"main": {"visits": ["port", "kind"]}}, policy_version="test")
+POLICY = Policy(
+    tables={"main": {"visits": ["port", "kind"]}},
+)
 FILTERS = {
     "ports": {"type": "string", "label": "港口", "multiple": True, "default": []},
     "kind": {"type": "string", "label": "船型", "default": None},
@@ -83,6 +85,18 @@ def test_filter_layout_uses_report_fields_and_refreshes_all_targets():
     definition["filterLayout"]["controls"]["ports"] = "select"
     with pytest.raises(Failure, match="缺少下拉候选来源"):
         refresh_options(definition)
+
+
+def test_optional_text_filter_accepts_empty_value_but_required_text_does_not():
+    spec = {"type": "string", "label": "名称", "default": ""}
+    data = script_definition("SELECT :keyword", {"keyword": spec}, [], "fixed")
+    assert data["parameters"] == {"keyword": None}
+    assert data["filters"]["keyword"]["default"] is None
+    assert refresh_parameters({"dataset": data}, {"filters": {"trial": {"keyword": ""}}}, datetime.now(), {}) == {
+        "trial": {"keyword": ""}
+    }
+    with pytest.raises(Failure, match="请填写筛选参数 keyword"):
+        script_definition("SELECT :keyword", {"keyword": spec | {"required": True}}, [], "fixed")
 
 
 @pytest.fixture
@@ -287,10 +301,9 @@ def test_trial_tool_executes_requested_cases_and_registers_only_default(files, o
     from server.reports.service import ReportService
 
     store, db = files, Mock()
-    store.db = lambda *args: nullcontext(db)
-    store.guard = Mock(
-        return_value=({"kind": "generate", "payload": '{"categoryId":"c"}', "owner": "test", "scope": "test"}, POLICY)
-    )
+    db.exec_driver_sql.return_value.scalar_one.return_value = 100
+    store.db = lambda *args, **kwargs: nullcontext(db)
+    store.guard = Mock(return_value=({"kind": "generate", "payload": '{"categoryId":"c"}', "owner": "test"}, POLICY))
     store.progress = Mock()
     store.next_version = Mock(return_value=1)
     store.event = Mock()
@@ -336,10 +349,37 @@ def test_trial_tool_executes_requested_cases_and_registers_only_default(files, o
     )
     assert published["version"] == 1
     version = next(
-        params[2] for (sql, params), _ in db.exec_driver_sql.call_args_list if sql.startswith("INSERT INTO versions")
+        call.args[1][2] for call in db.exec_driver_sql.call_args_list if call.args[0].startswith("INSERT INTO versions")
     )
     assert "def build_query" not in version
     assert json.loads(version)["dataset"]["scriptPath"] == saved["scriptPath"]
+
+
+async def test_diagnostic_trial_returns_preview_without_registering_a_report_dataset(files):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from server.agent.runtime import Runtime
+
+    db = Mock()
+    db.exec_driver_sql.return_value.scalar_one.return_value = 100
+    files.db = lambda *args, **kwargs: nullcontext(db)
+    files.guard = Mock(return_value=({}, POLICY))
+    files.progress = Mock()
+    runtime = Runtime(files.settings, files, LocalQuery(), Mock(), {"id": "t", "created": 0}, threading.Event())
+    runtime.authorized_tables = POLICY.tables
+
+    result = await runtime.trial_report_sql(
+        FILTER_SQL,
+        FILTERS,
+        purpose="确认字段格式",
+        resultUse="diagnostic",
+    )
+
+    assert result["resultUse"] == "diagnostic" and result["returnedRows"] == 3
+    assert "datasetId" not in result
+    assert not runtime.datasets and not runtime.probes
+    assert not any(call.args[0].startswith("INSERT INTO datasets") for call in db.exec_driver_sql.call_args_list)
 
 
 async def test_filter_samples_include_default_in_parallel_batch(files):
@@ -349,7 +389,8 @@ async def test_filter_samples_include_default_in_parallel_batch(files):
     from server.agent.runtime import Runtime
 
     db = Mock()
-    files.db = lambda *args: nullcontext(db)
+    db.exec_driver_sql.return_value.scalar_one.return_value = 100
+    files.db = lambda *args, **kwargs: nullcontext(db)
     files.guard = Mock(return_value=({}, POLICY))
     files.progress = Mock()
     started = threading.Barrier(3)
@@ -385,7 +426,9 @@ async def test_parallel_filter_samples_still_reject_column_changes(files):
 
     from server.agent.runtime import Runtime
 
-    files.db = lambda *args: nullcontext(Mock())
+    db = Mock()
+    db.exec_driver_sql.return_value.scalar_one.return_value = 100
+    files.db = lambda *args, **kwargs: nullcontext(db)
     files.guard = Mock(return_value=({}, POLICY))
     files.progress = Mock()
 
@@ -401,6 +444,10 @@ async def test_parallel_filter_samples_still_reject_column_changes(files):
     result = await runtime.trial_report_sql(FILTER_SQL, FILTERS, trials=[{"kind": "渔船"}])
     assert result["message"] == "不同筛选条件下的查询结果列或类型发生变化"
     assert result["failedCase"] == "第2组"
+    (failure,) = result["failures"]
+    assert failure["parameters"] == {"ports": [], "kind": "渔船"}
+    assert failure["expectedColumns"] == {"port": "string", "kind": "string"}
+    assert failure["actualColumns"] == {"port": "string", "kind": "integer"}
 
 
 async def test_revision_trials_reuse_current_selection_and_preserve_declared_defaults(files):
@@ -409,7 +456,9 @@ async def test_revision_trials_reuse_current_selection_and_preserve_declared_def
 
     from server.agent.runtime import Runtime
 
-    files.db = lambda *args: nullcontext(Mock())
+    db = Mock()
+    db.exec_driver_sql.return_value.scalar_one.return_value = 100
+    files.db = lambda *args, **kwargs: nullcontext(db)
     files.guard = Mock(return_value=({}, POLICY))
     files.progress = Mock()
     runtime = Runtime(files.settings, files, LocalQuery(), Mock(), {"id": "t", "created": 0}, threading.Event())
@@ -441,7 +490,7 @@ async def test_trial_identifies_invalid_filter_before_query(overrides, message):
     from server.agent.runtime import Runtime
 
     store, query = Mock(), Mock()
-    store.db.side_effect = lambda *args: nullcontext(Mock())
+    store.db.side_effect = lambda *args, **kwargs: nullcontext(Mock())
     store.guard.return_value = ({}, POLICY)
     runtime = Runtime(Settings(_env_file=None), store, query, Mock(), {"id": "t", "created": 0}, threading.Event())
     runtime.authorized_tables = POLICY.tables
@@ -457,7 +506,8 @@ async def test_publish_parameterized_query_reuses_rows_after_layout_correction(f
     from server.agent.runtime import Runtime
 
     db, reports = Mock(), Mock()
-    files.db = lambda *args: nullcontext(db)
+    db.exec_driver_sql.return_value.scalar_one.return_value = 100
+    files.db = lambda *args, **kwargs: nullcontext(db)
     files.guard = Mock(return_value=({}, POLICY))
     files.progress = Mock()
     query = Mock(wraps=LocalQuery())
@@ -546,7 +596,9 @@ def build_query(filters, available_tables):
         script, {"start": spec, "end": spec | {"label": "结束时间", "default": "2026-10-25"}}, ["start", "end"], "fixed"
     )
     tables = {"main": {"visits202610": ["ts"], "visits202611": ["ts"]}}
-    policy = Policy(table_families={"main": {"visits": "*"}}, policy_version="test")
+    policy = Policy(
+        table_families={"main": {"visits": "*"}},
+    )
 
     class Monthly:
         def execute(self, sql, params, *args):

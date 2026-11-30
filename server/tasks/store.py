@@ -7,7 +7,7 @@ import uuid
 from contextlib import contextmanager, suppress
 
 from ..config import Failure
-from ..database import mysql_engine
+from ..database import database_time, mysql_engine
 from ..diagnostics import logger
 
 TERMINAL = {"completed", "failed", "cancelled"}
@@ -379,14 +379,19 @@ class Store:
         return result
 
     @contextmanager
-    def db(self, write=False):
+    def db(self, transaction=False, *, scheduler=False):
+        if not transaction and not scheduler:
+            with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as db:
+                yield db
+            return
         with self.engine.begin() as db:
-            if write:
-                db.exec_driver_sql("SELECT id FROM scheduler WHERE id=1 FOR UPDATE")
+            if scheduler:
+                # 仅需要跨任务协调时锁调度器，普通事务只锁相关业务行。
+                db.exec_driver_sql("INSERT INTO scheduler(id) VALUES(1) ON DUPLICATE KEY UPDATE id=1")
             yield db
 
     def event(self, db, task_id, phase, status=None, **extra):
-        now = time.time()
+        now = database_time(db)
         if status:
             previous = (
                 db.exec_driver_sql("SELECT status,started,budget_usage FROM tasks WHERE id=%s", (task_id,))
@@ -450,7 +455,16 @@ class Store:
                 ],
                 now,
             )
-        db.exec_driver_sql("INSERT INTO events(task_id,body) VALUES(%s,%s)", (task_id, dumps(body)))
+        if status == "running":
+            written = db.exec_driver_sql(
+                "INSERT INTO events(task_id,body) SELECT id,%s FROM tasks "
+                "WHERE id=%s AND status='running' AND cancel=0",
+                (dumps(body), task_id),
+            )
+            if not written.rowcount:
+                return
+        else:
+            db.exec_driver_sql("INSERT INTO events(task_id,body) VALUES(%s,%s)", (task_id, dumps(body)))
         logger.info("taskId=%s status=%s phase=%s %s", task_id, status, phase, body["message"])
 
     def write_public_events(self, db, task_id, entries, now):
@@ -461,7 +475,7 @@ class Store:
             )
 
     def activities(self, task_id, *items):
-        with self.db(True) as db:
+        with self.db() as db:
             status = db.exec_driver_sql("SELECT status FROM tasks WHERE id=%s", (task_id,)).scalar()
             clarification_finished = status == "waiting_input" and all(
                 item["kind"] == "tool" and item.get("tool") == "request_clarification" and item["status"] == "succeeded"
@@ -470,15 +484,17 @@ class Store:
             if status != "completed" and not clarification_finished:
                 self.guard(db, task_id)
             self.write_public_events(
-                db, task_id, [dict(type="activity.updated", activity=item) for item in items], time.time()
+                db, task_id, [dict(type="activity.updated", activity=item) for item in items], database_time(db)
             )
 
     def model_metrics(self, task_id, metrics):
-        with self.db(True) as db:
-            task, _ = self.guard(db, task_id)
-            usage = json.loads(task["budget_usage"] or "{}")
-            usage["modelMetrics"] = metrics
-            db.exec_driver_sql("UPDATE tasks SET budget_usage=%s WHERE id=%s", (dumps(usage), task_id))
+        with self.db() as db:
+            self.guard(db, task_id)
+            db.exec_driver_sql(
+                "UPDATE tasks SET budget_usage=JSON_SET(COALESCE(budget_usage,JSON_OBJECT()), "
+                "'$.modelMetrics',JSON_EXTRACT(%s,'$')) WHERE id=%s AND status='running'",
+                (dumps(metrics), task_id),
+            )
 
     def sync_queue(self, db, entering=None, extra=None):
         rows = (
@@ -511,7 +527,7 @@ class Store:
                     row["id"],
                     "queued",
                     "queued",
-                    time.time(),
+                    database_time(db),
                     queueReason=reason,
                     message=message,
                     detail=detail,
@@ -521,28 +537,31 @@ class Store:
 
     def guard(self, db, task_id):
         task = db.exec_driver_sql("SELECT * FROM tasks WHERE id=%s", (task_id,)).mappings().first()
-        now = time.time()
+        now = database_time(db)
         if not task or task["status"] != "running" or task["cancel"] or task["lease"] < now:
-            state = {key: task.get(key) for key in ("status", "cancel", "lease", "worker")} if task else None
+            state = {key: task.get(key) for key in ("status", "phase", "cancel", "lease", "worker")} if task else None
             logger.warning("taskId=%s 任务状态检查未通过 state=%s checkedAt=%s", task_id, state, now)
             raise Failure("任务已停止", 409)
         policy = self.settings.policy()
-        if policy.fingerprint() != task["scope"]:
-            raise Failure("数据权限已变化，请重新提交", 403)
         return task, policy
 
     def progress(self, task_id, phase, *, returned_rows=None, truncated=None, detail=None, activity_id=None):
-        with self.db(True) as db:
+        with self.db() as db:
             self.guard(db, task_id)
             extra = {} if returned_rows is None else {"returnedRows": returned_rows, "truncated": bool(truncated)}
             if detail:
                 extra["detail"] = detail
             if activity_id:
                 extra["activityId"] = activity_id
-            if phase in TECHNICAL_PHASES:
-                self.record_event(db, task_id, phase, "running", time.time(), **extra)
-            else:
-                self.event(db, task_id, phase, **extra)
+            now = database_time(db)
+            if phase not in TECHNICAL_PHASES:
+                changed = db.exec_driver_sql(
+                    "UPDATE tasks SET phase=%s,updated=%s WHERE id=%s AND status='running' AND cancel=0",
+                    (phase, now, task_id),
+                )
+                if not changed.rowcount:
+                    raise Failure("任务已停止", 409)
+            self.record_event(db, task_id, phase, "running", now, **extra)
 
     def categories(self):
         with self.db() as db:
@@ -553,12 +572,14 @@ class Store:
                 ).mappings()
             ]
 
-    def category(self, db, category_id):
-        if not db.exec_driver_sql("SELECT 1 FROM report_categories WHERE id=%s", (category_id,)).scalar():
+    def category(self, db, category_id, *, for_update=False):
+        if not db.exec_driver_sql(
+            "SELECT 1 FROM report_categories WHERE id=%s" + (" FOR UPDATE" if for_update else ""), (category_id,)
+        ).scalar():
             raise Failure("报表类别不存在", 500)
 
     def save_category(self, owner, name, category_id=None):
-        with self.db(True) as db:
+        with self.db(scheduler=True) as db:
             if category_id is not None:
                 current_name = db.exec_driver_sql(
                     "SELECT name FROM report_categories WHERE id=%s", (category_id,)
@@ -580,9 +601,9 @@ class Store:
         return dict(categoryId=category_id, name=name)
 
     def remove_category(self, owner, category_id):
-        with self.db(True) as db:
+        with self.db(scheduler=True) as db:
             if not db.exec_driver_sql(
-                "SELECT 1 FROM report_categories WHERE owner=%s AND id=%s", (owner, category_id)
+                "SELECT 1 FROM report_categories WHERE owner=%s AND id=%s FOR UPDATE", (owner, category_id)
             ).scalar():
                 raise Failure("报表类别不存在或当前用户无权删除", 500)
             if db.exec_driver_sql("SELECT 1 FROM reports WHERE category_id=%s LIMIT 1", (category_id,)).scalar():
@@ -608,29 +629,29 @@ class Store:
     def report_record(self, db, report_id, policy, *, for_update=False):
         report = (
             db.exec_driver_sql(
-                "SELECT * FROM reports WHERE id=%s AND scope=%s" + (" FOR UPDATE" if for_update else ""),
-                (report_id, policy.fingerprint()),
+                "SELECT * FROM reports WHERE id=%s" + (" FOR UPDATE" if for_update else ""),
+                (report_id,),
             )
             .mappings()
             .first()
         )
         if not report:
-            raise Failure("报表不存在或当前权限不可访问", 500)
+            raise Failure("报表不存在", 500)
         return report
 
     def remove_report(self, report_id, owner, policy):
         quarantined = []
         try:
-            with self.db(True) as db:
+            with self.db(scheduler=True) as db:
                 report = self.report_record(db, report_id, policy, for_update=True)
                 if report["owner"] != owner:
                     raise Failure("当前用户无权删除该报表", 500)
                 task_rows = (
                     db.exec_driver_sql(
-                        """SELECT id,status,payload FROM tasks WHERE scope=%s AND
-                    (report_id=%s OR session=%s OR JSON_UNQUOTE(JSON_EXTRACT(payload,'$.reportId'))=%s)
+                        """SELECT id,status,payload FROM tasks WHERE
+                    report_id=%s OR session=%s OR JSON_UNQUOTE(JSON_EXTRACT(payload,'$.reportId'))=%s
                     FOR UPDATE""",
-                        (policy.fingerprint(), report_id, "report-" + report_id, report_id),
+                        (report_id, "report-" + report_id, report_id),
                     )
                     .mappings()
                     .all()
@@ -694,7 +715,7 @@ class Store:
                 logger.exception("清理已删除报表的脚本临时文件失败 path=%s", temporary)
 
     def publication(self, report_id, policy, change=None):
-        with self.db() as db:
+        with self.db(change is not None) as db:
             row = self.report_record(db, report_id, policy, for_update=change is not None)
             current = dict(
                 reportId=report_id,
@@ -731,11 +752,11 @@ class Store:
                 SELECT c.id AS categoryId,c.name AS categoryName,r.id AS reportId,r.name,r.description,
                        r.published_version AS publishedVersion
                 FROM reports r JOIN report_categories c ON c.id=r.category_id
-                WHERE r.scope=%s AND r.published_version IS NOT NULL
+                WHERE r.published_version IS NOT NULL
                   AND (LOCATE(LOWER(%s),LOWER(r.name))>0 OR LOCATE(LOWER(%s),LOWER(r.description))>0)
                 ORDER BY c.name,c.id,r.name,r.id
             """,
-                (policy.fingerprint(), keyword, keyword),
+                (keyword, keyword),
             ).mappings()
             groups = {}
             for row in rows:
@@ -757,7 +778,7 @@ class Store:
 
     def activate_version(self, report_id, policy, version):
         with self.db(True) as db:
-            report = self.report_record(db, report_id, policy)
+            report = self.report_record(db, report_id, policy, for_update=True)
             if version != report["active_version"]:
                 if not db.exec_driver_sql(
                     "SELECT 1 FROM versions WHERE report_id=%s AND version=%s", (report_id, version)
@@ -769,8 +790,8 @@ class Store:
 
     def move_report(self, report_id, policy, category_id):
         with self.db(True) as db:
-            report = self.report_record(db, report_id, policy)
-            self.category(db, category_id)
+            report = self.report_record(db, report_id, policy, for_update=True)
+            self.category(db, category_id, for_update=True)
             if category_id != report["category_id"]:
                 db.exec_driver_sql(
                     "UPDATE reports SET category_id=%s,updated=%s WHERE id=%s", (category_id, time.time(), report_id)
@@ -786,11 +807,11 @@ class Store:
                     """SELECT COALESCE(JSON_EXTRACT(e.body,'$.assistantMessage'),
                                        JSON_EXTRACT(e.body,'$.conversationMessage')) AS msg
                        FROM tasks t JOIN events e ON e.task_id=t.id
-                       WHERE t.owner=%s AND t.scope=%s AND t.session=%s AND t.kind='revision'
+                       WHERE t.owner=%s AND t.session=%s AND t.kind='revision'
                          AND t.version IS NULL AND JSON_EXTRACT(t.payload,'$.baseVersion')=%s
                          AND JSON_CONTAINS_PATH(e.body,'one','$.assistantMessage','$.conversationMessage')
                        ORDER BY e.seq""",
-                    (owner, policy.fingerprint(), "report-" + report_id, version["version"]),
+                    (owner, "report-" + report_id, version["version"]),
                 ).scalars()
                 snapshot["unpublishedMessages"] = [json.loads(message) for message in messages]
         return snapshot
@@ -813,9 +834,9 @@ class Store:
     def completed_report_tasks(self, report_id, policy, version):
         with self.db() as db:
             rows = db.exec_driver_sql(
-                """SELECT id,version,kind,payload FROM tasks WHERE report_id=%s AND scope=%s
+                """SELECT id,version,kind,payload FROM tasks WHERE report_id=%s
                     AND version<=%s AND status='completed'""",
-                (report_id, policy.fingerprint(), version),
+                (report_id, version),
             ).mappings()
             return {row["version"]: row for row in rows}
 
@@ -837,10 +858,10 @@ class Store:
         def request_hash(session):
             return hashlib.sha256(dumps([kind, payload, session]).encode()).hexdigest()
 
-        with self.db(True) as db:
+        with self.db(scheduler=True) as db:
             old = (
                 db.exec_driver_sql(
-                    "SELECT k.task_id AS id,k.request_hash,k.scope,t.session FROM request_keys k "
+                    "SELECT k.task_id AS id,k.request_hash,t.session FROM request_keys k "
                     "JOIN tasks t ON t.id=k.task_id WHERE k.owner=%s AND k.idem=%s",
                     (owner, idem),
                 )
@@ -848,16 +869,16 @@ class Store:
                 .first()
             )
             if old:
-                if old["request_hash"] != request_hash(old["session"]) or old["scope"] != policy.fingerprint():
-                    raise Failure("重复请求内容或权限不一致", 409)
+                if old["request_hash"] != request_hash(old["session"]):
+                    raise Failure("重复请求内容不一致", 409)
                 return old["id"]
             task_id = uid()
-            now = time.time()
+            now = database_time(db)
             if kind == "generate":
                 self.category(db, payload["categoryId"])
                 session = session_id = task_id
             else:
-                report = self.report_record(db, payload["reportId"], policy)
+                report = self.report_record(db, payload["reportId"], policy, for_update=True)
                 if report["active_version"] != payload["baseVersion"]:
                     raise Failure("报表已更新，请基于最新版本重试", 409)
                 session = "report-" + report["id"]
@@ -871,11 +892,10 @@ class Store:
             if count >= self.settings.max_queue or mine >= self.settings.per_user_tasks:
                 raise Failure("当前任务较多，请稍后重试", 429)
             db.exec_driver_sql(
-                "INSERT INTO tasks(id,owner,scope,session,kind,payload,status,phase,created,updated) VALUES(%s,%s,%s,%s,%s,%s,'queued','queued',%s,%s)",
+                "INSERT INTO tasks(id,owner,session,kind,payload,status,phase,created,updated) VALUES(%s,%s,%s,%s,%s,'queued','queued',%s,%s)",
                 (
                     task_id,
                     owner,
-                    policy.fingerprint(),
                     session,
                     kind,
                     dumps(dict(payload, sessionId=session_id)),
@@ -884,8 +904,8 @@ class Store:
                 ),
             )
             db.exec_driver_sql(
-                "INSERT INTO request_keys(owner,idem,request_hash,scope,task_id) VALUES(%s,%s,%s,%s,%s)",
-                (owner, idem, request_hash(session), policy.fingerprint(), task_id),
+                "INSERT INTO request_keys(owner,idem,request_hash,task_id) VALUES(%s,%s,%s,%s)",
+                (owner, idem, request_hash(session), task_id),
             )
             extra = (
                 {"conversationMessage": user_message(task_id, payload["instruction"])}
@@ -902,11 +922,10 @@ class Store:
                     """SELECT t.id, t.kind, t.status, t.created, t.payload, r.category_id
                 FROM tasks t
                 LEFT JOIN reports r ON r.id=JSON_UNQUOTE(JSON_EXTRACT(t.payload,'$.reportId'))
-                    AND r.scope=t.scope
-                WHERE t.owner=%s AND t.scope=%s AND t.kind IN ('generate','revision')
+                WHERE t.owner=%s AND t.kind IN ('generate','revision')
                     AND t.status IN ('queued','running','waiting_input')
                 ORDER BY t.created DESC, t.id DESC""",
-                    (owner, policy.fingerprint()),
+                    (owner,),
                 )
                 .mappings()
                 .all()
@@ -934,14 +953,14 @@ class Store:
             row = (
                 db.exec_driver_sql(
                     "SELECT t.*, (SELECT MAX(seq) FROM events WHERE task_id=t.id) AS cursor_seq "
-                    "FROM tasks t WHERE id=%s AND owner=%s AND scope=%s",
-                    (task_id, owner, policy.fingerprint()),
+                    "FROM tasks t WHERE id=%s AND owner=%s",
+                    (task_id, owner),
                 )
                 .mappings()
                 .first()
             )
             if not row:
-                raise Failure("任务不存在或当前权限不可访问", 500)
+                raise Failure("任务不存在或不属于当前用户", 500)
             payload = json.loads(row["payload"])
             session_id = payload.get("sessionId")
             if session_id is None:
@@ -959,6 +978,7 @@ class Store:
                 .mappings()
                 .all()
             )
+            now = database_time(db)
         activities, messages = {}, {}
         if public:
             history = []
@@ -980,7 +1000,7 @@ class Store:
             sessionId=session_id,
             status=row["status"],
             phase=latest.get("phase", row["phase"]),
-            serverTime=time.time(),
+            serverTime=now,
             createdAt=row["created"],
             cancelRequested=bool(row["cancel"]),
             eventId=latest.get("eventId", 0),
@@ -1013,10 +1033,26 @@ class Store:
                 snapshot["result"] = latest["result"]
         return snapshot
 
-    def maintain(self, db):
-        now = time.time()
+    def maintain(self, db=None):
+        if db is None:
+            with self.db() as connection:
+                expired = connection.exec_driver_sql(
+                    "SELECT 1 FROM tasks WHERE (status='running' AND lease<UNIX_TIMESTAMP(NOW(6))) "
+                    "OR (status='queued' AND updated<UNIX_TIMESTAMP(NOW(6))-%s) "
+                    "OR (status='waiting_input' AND updated<UNIX_TIMESTAMP(NOW(6))-%s) LIMIT 1",
+                    (self.settings.queue_seconds, self.settings.input_seconds),
+                ).scalar()
+            if expired:
+                with self.db(scheduler=True) as connection:
+                    self.maintain(connection)
+            return
+        now = database_time(db)
         for row in (
-            db.exec_driver_sql("SELECT * FROM tasks WHERE status IN ('queued','running','waiting_input')")
+            db.exec_driver_sql(
+                "SELECT * FROM tasks WHERE (status='running' AND lease<%s) "
+                "OR (status='queued' AND updated<%s) OR (status='waiting_input' AND updated<%s) FOR UPDATE",
+                (now, now - self.settings.queue_seconds, now - self.settings.input_seconds),
+            )
             .mappings()
             .all()
         ):
@@ -1031,13 +1067,17 @@ class Store:
                 self.event(db, row["id"], phase, "cancelled" if row["cancel"] else "failed")
 
     def claim(self, worker):
-        with self.db(True) as db:
+        self.maintain()
+        with self.db() as db:
+            if not db.exec_driver_sql("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1").scalar():
+                return None
+        with self.db(scheduler=True) as db:
             self.maintain(db)
             eligible = self.sync_queue(db)
             if eligible is None:
                 return None
             row = db.exec_driver_sql("SELECT * FROM tasks WHERE id=%s", (eligible,)).mappings().one()
-            now = time.time()
+            now = database_time(db)
             db.exec_driver_sql(
                 "UPDATE tasks SET worker=%s,started=%s,lease=%s WHERE id=%s",
                 (worker, now, now + self.settings.lease_seconds, row["id"]),
@@ -1046,7 +1086,7 @@ class Store:
             return dict(row)
 
     def finish(self, task_id, phase="failed", **extra):
-        with self.db(True) as db:
+        with self.db(scheduler=True) as db:
             row = db.exec_driver_sql("SELECT status,cancel FROM tasks WHERE id=%s", (task_id,)).mappings().first()
             if row and row["status"] == "running":
                 if row["cancel"]:
@@ -1055,7 +1095,7 @@ class Store:
 
     def cancel(self, task_id, owner, policy):
         self.task(task_id, owner, policy)
-        with self.db(True) as db:
+        with self.db(scheduler=True) as db:
             row = db.exec_driver_sql("SELECT status FROM tasks WHERE id=%s", (task_id,)).mappings().first()
             if row["status"] not in TERMINAL:
                 db.exec_driver_sql("UPDATE tasks SET cancel=1 WHERE id=%s", (task_id,))
@@ -1068,7 +1108,7 @@ class Store:
 
     def answer(self, task_id, owner, policy, answer):
         self.task(task_id, owner, policy)
-        with self.db(True) as db:
+        with self.db(scheduler=True) as db:
             self.maintain(db)
             row = db.exec_driver_sql("SELECT * FROM tasks WHERE id=%s", (task_id,)).mappings().first()
             if row["status"] != "waiting_input":

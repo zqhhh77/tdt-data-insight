@@ -3,6 +3,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 from server.agent.runtime import Runtime
 from server.api.app import create_app
 from server.config import Failure
+from server.database import database_time
 from server.reports.service import ReportService, public_snapshot
 from server.tasks.store import query_activity
 from server.tasks.worker import execute
@@ -431,9 +433,13 @@ def test_new_report_sessions_leases_and_idempotency(mysql_env):
     with pytest.raises(Failure):
         submit_generation(store, policy, "alice", "不同", "same-key")
     second = submit_generation(store, policy, "alice", "统计", "next-key")
+    with store.engine.begin() as db:
+        db.exec_driver_sql("DELETE FROM scheduler")
     with ThreadPoolExecutor(max_workers=2) as pool:
         claims = list(pool.map(store.claim, ["worker1", "worker2"]))
     assert {item["id"] for item in claims} == {first, second}
+    with store.db() as db:
+        assert db.exec_driver_sql("SELECT id FROM scheduler").scalars().all() == [1]
     assert store.task(first, "alice", policy)["sessionId"] != store.task(second, "alice", policy)["sessionId"]
     with store.db(True) as db:
         db.exec_driver_sql("UPDATE tasks SET lease=%s WHERE id=%s", (time.time() - 1, first))
@@ -461,8 +467,34 @@ def test_wait_input_releases_slot_and_expires(mysql_env):
     assert store.task(task, "alice", policy)["phase"] == "expired"
 
 
-def test_http_proxy_identity_download_sse_and_scope_change(mysql_env):
-    settings, store, _, _, _, _, policy_path = mysql_env
+@pytest.mark.parametrize("host_offset", [-2466, 2466])
+def test_task_lifecycle_uses_shared_clock_across_hosts(mysql_env, monkeypatch, host_offset):
+    settings, store, *_ = mysql_env
+    policy = settings.policy()
+    with store.db() as db:
+        before = database_time(db)
+    host_clock = SimpleNamespace(time=lambda: before + host_offset)
+    monkeypatch.setattr("server.tasks.store.time", host_clock)
+    task_id = submit_generation(store, policy, "alice", "统计", "clock-key")
+    host_clock.time = lambda: before - host_offset
+    with store.db(True) as db:
+        store.maintain(db)
+    assert store.claim("clock-worker")["id"] == task_id
+    host_clock.time = lambda: before + host_offset
+    with store.db(True) as db:
+        store.maintain(db)
+        task, _ = store.guard(db, task_id)
+        assert before <= task["created"] <= task["started"] <= database_time(db)
+        assert task["lease"] == task["started"] + settings.lease_seconds
+    store.finish(task_id)
+    with store.db() as db:
+        row = db.exec_driver_sql("SELECT * FROM tasks WHERE id=%s", (task_id,)).mappings().one()
+        assert row["updated"] <= database_time(db)
+        assert json.loads(row["budget_usage"])["seconds"] == pytest.approx(row["updated"] - row["started"])
+
+
+def test_http_proxy_identity_and_config_changes_do_not_hide_saved_work(mysql_env):
+    settings, store, _, _, orders_db, _, policy_path = mysql_env
     task, report, _ = generate(mysql_env)
     with TestClient(create_app(settings, store), raise_server_exceptions=False) as client:
         assert client.get(f"/reports/{report['reportId']}").status_code == 401
@@ -475,9 +507,14 @@ def test_http_proxy_identity_download_sse_and_scope_change(mysql_env):
         assert "rows" in client.get("/api/reports", headers=alice).json()
         assert client.get(f"/reports/{report['reportId']}", headers={"user_id": "bob"}).status_code == 200
         policy_config = json.loads(policy_path.read_text())
-        policy_config["policy_version"] = "2"
+        policy_config["tables"][orders_db]["orders"].append("secret")
         policy_path.write_text(json.dumps(policy_config))
-        assert client.get(f"/reports/{report['reportId']}", headers=alice).status_code == 500
+        assert client.get(f"/reports/{report['reportId']}", headers=alice).status_code == 200
+        assert client.get(f"/api/report-tasks/{task}", headers=alice).status_code == 200
+        policy_config["context"] = "更新后的业务口径"
+        policy_path.write_text(json.dumps(policy_config))
+        assert client.get(f"/reports/{report['reportId']}", headers=alice).status_code == 200
+        assert client.get(f"/api/report-tasks/{task}", headers=alice).status_code == 200
 
 
 async def test_real_runtime_uses_sdk_and_publishes(mysql_env):

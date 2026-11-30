@@ -157,7 +157,7 @@ async def generate_metadata(settings):
         parameters=OpenAIChatModel.Parameters(
             max_tokens=settings.output_tokens,
             parallel_tool_calls=False,
-            reasoning_effort="none" if settings.adaptive_reasoning or settings.fast_single_query else None,
+            reasoning_effort="none",
         ),
         client_kwargs={"timeout": 90, "max_retries": 1},
     )
