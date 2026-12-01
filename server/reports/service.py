@@ -1,18 +1,21 @@
 import decimal
 import json
 import re
+import threading
 import time
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from datetime import datetime
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from ..agent.session import assistant_message, conversation_checkpoint
-from ..config import DEFAULT_TIME_ZONE, DISPLAY_TIME_FORMAT, ROOT, Failure
+from ..agent.session import assistant_message, conversation_checkpoint, restore_conversation
+from ..config import DEFAULT_TIME_ZONE, DISPLAY_TIME_FORMAT, QUERY_CONCURRENCY, ROOT, Failure
 from ..contracts import Block
 from ..tasks.store import dumps, uid
 from .chart_assets import CHART_LICENSE, CHART_SCRIPTS, FILTER_SCRIPT, REPORT_CSP
 from .page import page_parts
-from .refresh import refresh_options, report_datasets
+from .refresh import filter_choices, refresh_options, refresh_parameters, relative_bounds, report_datasets
+from .scripts import build_query, execute_saved
 
 ENV = Environment(loader=FileSystemLoader(ROOT / "report-templates"), autoescape=select_autoescape())
 NUMERIC_COLUMNS = {"decimal", "float", "integer"}
@@ -479,6 +482,107 @@ def public_snapshot(definition, report_id, version, time_zone, options=None):
     if definition.get("analysis"):
         snapshot["analysis"] = definition["analysis"]
     return snapshot
+
+
+class LiveReportService:
+    def __init__(self, time_zone):
+        self.time_zone = time_zone
+        self.executor = ThreadPoolExecutor(max_workers=QUERY_CONCURRENCY, thread_name_prefix="tdt-live-query")
+        self.query_slots = threading.BoundedSemaphore(QUERY_CONCURRENCY)
+
+    def close(self):
+        self.executor.shutdown(wait=True, cancel_futures=True)
+
+    def data(self, store, query, report_id, body, owner, policy):
+        saved = store.report_snapshot(report_id, owner, policy, version=body.baseVersion)
+        definition = json.loads(saved["definition"])
+        if not definition.get("blocks") or not definition.get("dataset", {}).get("datasetId"):
+            raise Failure("历史版本缺少结构化定义，请重新生成报表", 409)
+        payload = body.model_dump(mode="json", exclude_none=True)
+        now = datetime.now(self.time_zone)
+        parameters = refresh_parameters(definition, payload, now, policy.table_families)
+        datasets = report_datasets(definition)
+        if not self.query_slots.acquire(blocking=False):
+            raise Failure("当前查询较多，请稍后重试", 429)
+        try:
+            cancelled = threading.Event()
+            tables = (
+                query.authorized_tables(policy, cancelled)
+                if any(d.get("queryVersion") in (2, 3) for d in datasets.values())
+                else None
+            )
+
+            def execute_dataset(key, data):
+                result = execute_saved(store, query, data, parameters[key], tables, policy, cancelled)
+                return data | result | {"datasetId": key}
+
+            futures = {key: self.executor.submit(execute_dataset, key, data) for key, data in datasets.items()}
+            done, pending = wait(futures.values(), return_when=FIRST_EXCEPTION)
+            failure = None
+            for future in done:
+                try:
+                    future.result()
+                except Exception as error:
+                    failure = error
+                    break
+            if failure is not None:
+                cancelled.set()
+                for future in pending:
+                    future.cancel()
+                wait(futures.values())
+                raise failure
+            refreshed = {key: future.result() for key, future in futures.items()}
+        finally:
+            self.query_slots.release()
+        definition["dataset"] = refreshed.pop(definition["dataset"]["datasetId"])
+        definition["datasets"] = refreshed
+        for field in ("dateFormat", "timeRange"):
+            if field in payload:
+                definition[field] = payload[field]
+        snapshot = public_snapshot(definition, report_id, saved["version"], self.time_zone)
+        midnights = []
+        for group in snapshot["filters"]["datasets"]:
+            rule = group["timeRange"]
+            if group["timeBounds"] and rule != "fixed":
+                zone = rule.get("timeZone") if isinstance(rule, dict) else None
+                _, midnight = relative_bounds(dict(kind="calendar", unit="day", count=1, timeZone=zone), now)
+                midnights.append(midnight.timestamp())
+        if midnights:
+            snapshot["nextDayRefreshSeconds"] = max(0, min(midnights) - time.time())
+        return snapshot
+
+
+def load_filter_choices(store, query, report_id, owner, policy, version, dataset_id, parameter, search):
+    report = store.report_snapshot(report_id, owner, policy, version=version)
+    cancelled = threading.Event()
+    tables = policy.tables
+    if policy.table_families or any(cols == "*" for entries in tables.values() for cols in entries.values()):
+        tables = query.authorized_tables(policy, cancelled)
+
+    def choice_source(source):
+        script = store.dataset_scripts(source, load=True)["script"]
+        if source.get("scriptPath", "").endswith(".sql"):
+            return {"sql": script, "parameters": {}}
+        return build_query(script, {}, tables)
+
+    return filter_choices(
+        json.loads(report["definition"]),
+        dataset_id,
+        parameter,
+        search,
+        lambda sql, params: query.execute(sql, params, policy, cancelled, authorized_tables=tables),
+        choice_source,
+        tables=tables,
+    )
+
+
+def report_conversation(store, report_id, owner, policy, version):
+    report = store.report_snapshot(report_id, owner, policy, version=version, with_conversation=True)
+    state = restore_conversation(store, report, policy)
+    messages = {msg.id: dict(id=msg.id, role=msg.role, text=msg.get_text_content()) for msg in state.context}
+    for msg in report.get("unpublishedMessages", []):
+        messages[msg["id"]] = {key: msg[key] for key in ("id", "role", "text")}
+    return dict(sessionId=state.session_id, version=report["version"], messages=list(messages.values()))
 
 
 class ReportService:

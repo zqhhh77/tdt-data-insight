@@ -311,7 +311,8 @@ class Runtime:
                     limit,
                 )
                 phase = "model_limit" if kind == "model" else "tool_limit"
-                raise Failure("已达到当前 Agent 调用次数上限", 409, phase=phase)
+                details = {"budgetScope": budget_scope, "modelCallLimit": limit} if kind == "model" else None
+                raise Failure("已达到当前 Agent 调用次数上限", 409, phase=phase, details=details)
             if budget_scope == "parent":
                 patch.setdefault("parent", {})[kind] = number
             else:
@@ -397,7 +398,7 @@ class Runtime:
                 self.finish_activity(activity, "failed", "工具调用未完成。")
                 if finish_task:
                     self.cancelled.set()
-                    self.store.finish(self.task_id, error.phase, failedTool=fn.__name__)
+                    self.store.finish(self.task_id, error.phase, failure_details=error.details, failedTool=fn.__name__)
                 raise
             except Exception as error:
                 self.finish_activity(activity, "failed", "工具调用发生异常。")

@@ -163,6 +163,8 @@ def test_manual_publication_keeps_name_and_pins_version(mysql_env):
     with TestClient(create_app(settings, store), headers={"user_id": "alice"}) as client:
         assert client.get(url).json()["data"]["publishedVersion"] is None
         assert client.get(listing).json()["rows"] == []
+        assert client.get("/api/reports", params={"keyword": "  "}).json()["rows"][0]["name"] is None
+        assert client.get("/api/reports", params={"keyword": "订单"}).json()["rows"] == []
         for _ in range(2):
             assert client.put(url, json=first).json()["data"] == card
         revision = store.submit("alice", policy, "revision", dict(reportId=rid, baseVersion=1), "revise-order")
@@ -174,6 +176,10 @@ def test_manual_publication_keeps_name_and_pins_version(mysql_env):
         assert client.put(url, json=first, headers={"user_id": "bob"}).json()["data"] == card
         editing = client.get("/api/reports").json()["rows"][0]
         assert (editing["version"], editing["publishedVersion"]) == (2, 1)
+        assert client.get("/api/reports", params={"keyword": "  单看  "}).json()["rows"] == [editing]
+        assert client.get(listing, params={"keyword": "  单看  "}).json()["rows"][0]["reports"] == [card]
+        assert client.get("/api/reports", params={"keyword": "金额"}).json()["rows"] == []
+        assert client.get("/api/reports", params={"keyword": "%"}).json()["rows"] == []
         next_version = dict(name="新名称", version=2, expectedPublishedVersion=1)
         assert client.put(url, json=next_version | {"version": 3}).status_code == 404
         assert client.put(url, json=next_version).json()["data"] == card | dict(name="新名称", publishedVersion=2)
@@ -577,7 +583,7 @@ async def test_real_runtime_uses_sdk_and_publishes(mysql_env):
     assert store.report_snapshot(state["reportId"], "alice", policy)["definition"] == published["definition"]
 
 
-async def test_clarification_resume_preserves_model_budget(mysql_env):
+async def test_clarification_resume_preserves_model_budget(mysql_env, monkeypatch):
     settings, store, query, *_ = mysql_env
     settings.model_calls = 1
     policy = settings.policy()
@@ -590,9 +596,24 @@ async def test_clarification_resume_preserves_model_budget(mysql_env):
     assert store.task(task_id, "alice", policy)["status"] == "waiting_input"
     store.answer(task_id, "alice", policy, "本月")
     task = store.claim("worker")
-    resumed = Runtime(settings, store, query, ReportService(store), task, threading.Event())
-    with pytest.raises(Failure, match="次数上限"):
-        resumed.consume("model")
+
+    async def resume(runtime):
+        runtime.consume("model")
+
+    monkeypatch.setattr(Runtime, "run", resume)
+    await execute(settings, store, query, ReportService(store), task)
+    store.finish(task_id, "model_limit")
+
+    state = store.task(task_id, "alice", policy)
+    assert (state["status"], state["phase"]) == ("failed", "model_limit")
+    with store.db() as db:
+        sample = (
+            db.exec_driver_sql("SELECT * FROM report_model_limit_cases WHERE task_id=%s", (task_id,)).mappings().one()
+        )
+    assert sample["instruction"] == "统计" and json.loads(sample["answers"]) == ["本月"]
+    assert sample["budget_scope"] == "parent" and sample["model_call_limit"] == 1
+    assert json.loads(sample["budget_usage"])["parent"]["model"] == 1
+    assert sample["kind"] == "generate" and sample["report_id"] is None and sample["base_version"] is None
 
 
 async def test_report_conversation_survives_clarification_and_revision(mysql_env):

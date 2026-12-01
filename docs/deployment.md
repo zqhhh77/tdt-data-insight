@@ -105,6 +105,20 @@ SSE 支持游标续接。`waiting_input` 期间保持连接，提交 `answer` �
 
 Worker 默认将 INFO 日志写到标准错误。在 Worker 终端或进程管理器日志中搜索 `taskId=<任务ID>`，可跟踪模型请求轮次、连接建立、响应流耗时、首个响应片段耗时、工具名、脚本试跑组次、数据库执行阶段、返回行数与截断状态。模型服务返回用量时记录 `inputTokens` 和 `outputTokens`。同一条 SQL 的日志共用 `queryRef`。筛选候选请求在 API 进程执行，可在 API 日志中按 `queryRef` 查看。平台库 `budget_usage` 记录模型与工具调用次数，旧记录的 `tokens` 为当时的预扣值。
 
+## 模型调用超限记录
+
+新建或修订报表因模型调用次数超限而以 `model_limit` 结束时，Worker 将样本写入平台库 `report_model_limit_cases`。以任务 ID 为主键，每个任务保存一条。记录包括需求原文、补充回答、报表与基础版本、失败前的阶段、模型名称、触发上限的 Agent 范围和调用上限，以及主 Agent 与各子 Agent 的用量。
+
+已有部署先使用具备建表权限的账号运行 `uv run --locked --no-dev python -m server.manage init-db`，再启动新版 Worker。样本从新版 Worker 开始记录。使用平台库账号查询，`task_id` 可关联任务事件和 Worker 日志。
+
+```sql
+SELECT task_id, kind, report_id, base_version, instruction, answers,
+       last_phase, model_name, budget_scope, model_call_limit, budget_usage,
+       FROM_UNIXTIME(failed_at) AS failed_at
+FROM report_model_limit_cases
+ORDER BY failed_at DESC;
+```
+
 ## 数据与依赖
 
 确认模型供应商允许接收授权 schema、管理员 context 和最多五行业务预览后才启用 model_data_allowed。发布只接收受限的数据范围概述和声明式组件，其他模型自由文本不进入浏览器；数据库数据本身仍需按授权分类，敏感字段不要加入允许列。下载权限默认关闭。

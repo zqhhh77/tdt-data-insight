@@ -74,7 +74,7 @@ async def execute(settings, store, query, reports, task, model=None, shutdown=No
         raise
     except Failure as error:
         logger.warning("taskId=%s 任务失败 phase=%s code=%s", task["id"], error.phase, error.code)
-        store.finish(task["id"], error.phase)
+        store.finish(task["id"], error.phase, failure_details=error.details)
     except Exception as error:
         number = error.orig.args[0] if isinstance(error, DBAPIError) and error.orig.args else "-"
         frame = traceback.extract_tb(error.__traceback__)[-1]

@@ -11,9 +11,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-from server.api.app import create_app
+from server.api.app import authenticate, create_app
 from server.config import Failure, Policy, Settings
-from server.security.auth import authenticate
 from server.tasks.store import Store, script_paths
 
 
@@ -597,8 +596,7 @@ def test_task_submission_has_no_request_frequency_limit(kind):
 
 async def test_same_user_can_open_five_sse_connections_without_database_registration():
     snapshot = dict(taskId="t", sessionId="s", status="completed", eventId=1, result={"reportId": "r", "version": 1})
-    app = create_app(Settings(_env_file=None))
-    app.state.store = SimpleNamespace(task=lambda *_: snapshot)
+    app = create_app(Settings(_env_file=None), SimpleNamespace(task=lambda *_: snapshot))
     opened, snapshots = [], []
     all_open = asyncio.Event()
     scope = dict(
@@ -630,7 +628,8 @@ async def test_same_user_can_open_five_sse_connections_without_database_registra
 
         await app(dict(scope), received.get, send)
 
-    await asyncio.wait_for(asyncio.gather(*(request() for _ in range(5))), timeout=3)
+    async with app.router.lifespan_context(app):
+        await asyncio.wait_for(asyncio.gather(*(request() for _ in range(5))), timeout=3)
     assert opened == [200] * 5
     assert len(snapshots) == 5 and all(b"event: snapshot" in body for body in snapshots)
 
@@ -703,7 +702,10 @@ async def test_report_sse_delivers_conversation_and_published_version(mode, even
     v2_records.insert(3, dict(type="activity.updated", activity=activity, serverTime=60, taskId="task", eventId=10))
     v2_records.insert(4, dict(type="message.upserted", item=answer, serverTime=60, taskId="task", eventId=11))
 
-    class Store:
+    class EventStore(Store):
+        def __init__(self):
+            pass
+
         def task(self, task_id, owner, current_policy, version=1):
             state = completed if sent_question.is_set() else waiting
             state = dict(state, phase=state["status"], modelMetrics=model_metrics)
@@ -742,9 +744,7 @@ async def test_report_sse_delivers_conversation_and_published_version(mode, even
                 return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: rows))
 
     policy = Policy()
-    app = create_app(SimpleNamespace(policy=lambda: policy))
-    app.state.store = Store()
-    app.state.choice_query = SimpleNamespace(execute=lambda *_: fresh)
+    app = create_app(SimpleNamespace(policy=lambda: policy), EventStore())
     headers = [(b"user_id", b"alice")]
     if mode != "snapshot":
         headers.append((b"last-event-id", b"0" if mode == "live" else b"12" if event_version == 2 else b"4"))
@@ -778,7 +778,9 @@ async def test_report_sse_delivers_conversation_and_published_version(mode, even
             assert message["more_body"]
             sent_question.set()
 
-    await asyncio.wait_for(app(scope, received.get, send), timeout=5)
+    async with app.router.lifespan_context(app):
+        app.state.choice_query = SimpleNamespace(execute=lambda *_: fresh, engine=SimpleNamespace(dispose=lambda: None))
+        await asyncio.wait_for(app(scope, received.get, send), timeout=5)
     assert all(not write and not scheduler for write, scheduler in connections)
     data = [json.loads(frame["data"])["data"] for frame in frames]
     assert {item["sessionId"] for item in data} == {"server-session"}

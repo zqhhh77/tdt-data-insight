@@ -745,6 +745,21 @@ class Store:
             )
             return target
 
+    def reports(self, keyword=""):
+        with self.db() as db:
+            return (
+                db.exec_driver_sql(
+                    """SELECT r.id AS reportId,r.active_version AS version,r.updated,r.name,
+                              r.published_version AS publishedVersion,c.id AS categoryId,c.name AS categoryName
+                       FROM reports r JOIN report_categories c ON c.id=r.category_id
+                       WHERE %s = '' OR LOCATE(LOWER(%s),LOWER(r.name)) > 0
+                       ORDER BY r.updated DESC""",
+                    (keyword, keyword),
+                )
+                .mappings()
+                .all()
+            )
+
     def published_reports(self, policy, keyword):
         with self.db() as db:
             rows = db.exec_driver_sql(
@@ -947,6 +962,21 @@ class Store:
             )
         return result
 
+    def task_updates(self, task_id, owner, policy, after, event_version):
+        state = self.task(task_id, owner, policy)
+        with self.db() as db:
+            rows = (
+                db.exec_driver_sql(
+                    "SELECT seq,body FROM events WHERE task_id=%s AND seq>%s AND "
+                    + (PUBLIC_EVENTS if event_version == 2 else LEGACY_EVENTS)
+                    + " ORDER BY seq LIMIT 100",
+                    (task_id, after),
+                )
+                .mappings()
+                .all()
+            )
+        return state, rows
+
     def task(self, task_id, owner, policy, event_version=1):
         public = event_version == 2
         with self.db() as db:
@@ -1085,13 +1115,33 @@ class Store:
             self.event(db, row["id"], "prepare", "running")
             return dict(row)
 
-    def finish(self, task_id, phase="failed", **extra):
+    def finish(self, task_id, phase="failed", *, failure_details=None, **extra):
         with self.db(scheduler=True) as db:
-            row = db.exec_driver_sql("SELECT status,cancel FROM tasks WHERE id=%s", (task_id,)).mappings().first()
+            row = db.exec_driver_sql("SELECT status,cancel,phase FROM tasks WHERE id=%s", (task_id,)).mappings().first()
             if row and row["status"] == "running":
                 if row["cancel"]:
                     phase = "cancelled"
                 self.event(db, task_id, phase, "cancelled" if phase == "cancelled" else "failed", **extra)
+                if phase == "model_limit":
+                    details = failure_details or {}
+                    db.exec_driver_sql(
+                        """INSERT INTO report_model_limit_cases
+                           (task_id, kind, report_id, base_version, instruction, answers, last_phase,
+                            model_name, budget_scope, model_call_limit, budget_usage, failed_at)
+                           SELECT id, kind, COALESCE(report_id, JSON_UNQUOTE(JSON_EXTRACT(payload,'$.reportId'))),
+                                  JSON_UNQUOTE(JSON_EXTRACT(payload,'$.baseVersion')),
+                                  JSON_UNQUOTE(JSON_EXTRACT(payload,'$.instruction')),
+                                  COALESCE(JSON_EXTRACT(payload,'$.answers'), '[]'), %s, %s, %s, %s,
+                                  COALESCE(budget_usage, '{}'), updated
+                           FROM tasks WHERE id=%s AND kind IN ('generate', 'revision')""",
+                        (
+                            row["phase"],
+                            self.settings.model_name,
+                            details.get("budgetScope"),
+                            details.get("modelCallLimit"),
+                            task_id,
+                        ),
+                    )
 
     def cancel(self, task_id, owner, policy):
         self.task(task_id, owner, policy)

@@ -373,7 +373,7 @@ data: {"code":200,"message":"连接正常","data":{"taskId":"t1","sessionId":"s1
 | `PUT /api/report-categories/{categoryId}` | 同创建的请求体，返回改名后的类别 |
 | `DELETE /api/report-categories/{categoryId}` | 成功返回 `data: null`。类别仍被报表或未结束的生成任务使用时返回 `409` |
 | `PUT /api/reports/{reportId}/category` | `{"categoryId":"目标类别ID"}`，成功返回 `data: null` |
-| `GET /api/reports` | 顶层 `rows: [{reportId,name,version,publishedVersion,updated,categoryId,categoryName}]`，按更新时间倒序返回最近 100 条。`version` 为当前编辑版本，首次发布前 `name` 和 `publishedVersion` 为 `null` |
+| `GET /api/reports` | 可选参数 `keyword` 按报表名称做字面包含匹配，例如 `/api/reports?keyword=报警`。按更新时间倒序返回全部匹配报表，顶层为 `rows: [{reportId,name,version,publishedVersion,updated,categoryId,categoryName}]`。`version` 为当前编辑版本，首次发布前 `name` 和 `publishedVersion` 为 `null` |
 | `GET /api/reports/{reportId}/versions` | 顶层 `rows: [{version,active}]`，版本号降序 |
 | `PUT /api/reports/{reportId}/active-version` | `{"version":2}`，成功返回 `data: null` |
 | `GET /api/reports/{reportId}/view?v={version}`、`GET /reports/{reportId}?v={version}` | 兼容旧展示链接，和 `GET /data` 一样重新查库 |
@@ -403,7 +403,7 @@ data: {"code":200,"message":"连接正常","data":{"taskId":"t1","sessionId":"s1
 {"code":200,"message":"发布成功","data":{"reportId":"r1","name":"近三天报警统计","description":"按报警发生时间统计","publishedVersion":2}}
 ```
 
-3. 发布成功后重新请求 `GET /api/report-publications`。可选参数 `keyword` 按名称或简介做字面包含匹配。结果按分类分组，只含当前身份可访问的已发布看板，无匹配返回顶层 `rows: []`。
+3. 发布成功后重新请求 `GET /api/report-publications`。可选参数 `keyword` 按名称或简介做字面包含匹配，例如 `/api/report-publications?keyword=报警`。结果按分类分组，只含当前身份可访问的已发布看板。两个列表接口均去除关键词首尾空白，匹配时忽略字母大小写，空关键词展示默认列表，无匹配时返回顶层 `rows: []`。
 
 ```json
 {"code":200,"message":"查询成功","rows":[{"categoryId":"c1","categoryName":"报警统计","reports":[{"reportId":"r1","name":"近三天报警统计","description":"按报警发生时间统计","publishedVersion":2}]}]}

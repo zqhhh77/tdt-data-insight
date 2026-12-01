@@ -15,6 +15,7 @@ from server.agent.runtime import Runtime
 from server.config import Failure, Policy, Settings
 from server.query.service import QueryService
 from server.tasks.store import Store, public_event
+from server.tasks.worker import execute as execute_task
 
 
 def merge_budget_usage(task, patch):
@@ -37,6 +38,53 @@ def test_old_token_reservation_does_not_block_the_next_model_call():
     assert runtime.consume("model") == 10
     saved = db.exec_driver_sql.call_args.args[1][0]
     assert json.loads(saved)["parent"] == {"model": 10, "tool": 0}
+
+
+@pytest.mark.parametrize(
+    ("status", "cancel", "kind", "final_phase"),
+    [
+        ("running", False, "model", "model_limit"),
+        ("running", False, "tool", "tool_limit"),
+        ("running", True, "model", "cancelled"),
+        ("completed", False, "model", None),
+        ("waiting_input", False, "model", None),
+    ],
+)
+async def test_worker_records_only_terminal_model_limits(status, cancel, kind, final_phase, monkeypatch):
+    settings = Settings(_env_file=None, model_name="test-model", model_calls=1, tool_calls=1)
+    db = Mock()
+    store = Store.__new__(Store)
+    store.settings = settings
+    store.db = Mock(return_value=nullcontext(db))
+    store.event = Mock()
+    store.guard = Mock(return_value=({"budget_usage": '{"parent":{"model":1,"tool":1}}'}, None))
+    db.exec_driver_sql.return_value.mappings.return_value.first.return_value = {
+        "status": status,
+        "cancel": cancel,
+        "phase": "action_required",
+    }
+
+    async def exhausted(runtime):
+        runtime.consume(kind)
+
+    monkeypatch.setattr(Runtime, "run", exhausted)
+    await execute_task(settings, store, None, None, {"id": "task", "kind": "generate"})
+
+    inserts = [
+        call for call in db.exec_driver_sql.call_args_list if "INSERT INTO report_model_limit_cases" in call.args[0]
+    ]
+    if final_phase is None:
+        store.event.assert_not_called()
+    else:
+        store.event.assert_called_once_with(
+            db, "task", final_phase, "cancelled" if final_phase == "cancelled" else "failed"
+        )
+    if final_phase == "model_limit":
+        assert len(inserts) == 1
+        assert inserts[0].args[1] == ("action_required", "test-model", "parent", 1, "task")
+        store.db.assert_called_with(scheduler=True)
+    else:
+        assert not inserts
 
 
 def test_child_budget_does_not_reduce_parent_budget():

@@ -625,8 +625,7 @@ def test_live_data_uses_legacy_python_query_and_saved_controls(files):
 
     from fastapi.testclient import TestClient
 
-    from server.api.app import create_app
-    from server.security.auth import authenticate
+    from server.api.app import authenticate, create_app
 
     data = script_definition(SCRIPT, FILTERS, [], "fixed")
     original = run(data, data["parameters"]) | {"scriptPath": files.save_script(SCRIPT)}

@@ -11,14 +11,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import OperationalError
 
 from server.agent.runtime import Runtime
-from server.api.app import create_app
+from server.api.app import authenticate, create_app
 from server.config import Failure, Policy, Settings
 from server.query.policy import validate
 from server.reports.refresh import refresh_options, refresh_parameters
 from server.reports.scripts import execute_saved, script_definition
 from server.reports.service import ReportService, public_snapshot
 from server.reports.sql import prepare_sql
-from server.security.auth import authenticate
 from server.tasks.store import Store, uid
 
 

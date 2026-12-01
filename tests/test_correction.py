@@ -199,7 +199,9 @@ async def test_terminal_tool_failures_still_stop_task(code):
         await rt.wrap(blocked).call()
     assert caught.value is error
     assert rt.cancelled.is_set()
-    rt.store.finish.assert_called_once_with(rt.task_id, error.phase, failedTool="blocked")
+    rt.store.finish.assert_called_once_with(
+        rt.task_id, error.phase, failure_details=error.details, failedTool="blocked"
+    )
 
 
 async def test_query_problem_survives_chart_patch_and_reviewer_sees_sql():

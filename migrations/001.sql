@@ -39,3 +39,11 @@ CREATE TABLE IF NOT EXISTS datasets (
  id CHAR(32) PRIMARY KEY, task_id CHAR(32) NOT NULL, definition MEDIUMTEXT NOT NULL,
  KEY datasets_task(task_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS report_model_limit_cases (
+ task_id CHAR(32) PRIMARY KEY, kind VARCHAR(16) NOT NULL,
+ report_id CHAR(32), base_version INT,
+ instruction TEXT, answers TEXT NOT NULL,
+ last_phase VARCHAR(24) NOT NULL, model_name TEXT NOT NULL,
+ budget_scope VARCHAR(80), model_call_limit INT, budget_usage TEXT NOT NULL,
+ failed_at DOUBLE NOT NULL, KEY report_model_limit_time(failed_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
