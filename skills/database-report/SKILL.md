@@ -21,7 +21,9 @@ description: 通过 AgentScope 2.0.12 受控工具查询已授权 MySQL 数据�
 
 用户已列明要对比的维度，按本轮指定的维度、指标和筛选直接交付，比如“仅按设备类型、所属区域分别比较平均处理时长”，就给出这两项对比。仅在首次生成且用户委托开放式多维设计时调用 explore_display，让展示探索子 Agent 从时间、分类、区域、主体、状态、数值分布和交叉维度中试查互补的展示方案。已有报表的任何修订都不调用 explore_display；明确新增维度或指标时直接试跑对应查询。探索目标是让数据在指标、图表和明细中更清楚，不分析数据形成原因，不推断因果关系。已经准备好两条独立 SQL、各自筛选定义和代表性 trials 时，可用 validate_with_subagents 并行验证；单条查询直接试跑。复用已经试跑成功的 datasetId，不重复执行相同 SQL。
 
-指定维度时，discover_metadata 只传选表所需参数，省略 explorationGoal。一次 explore_sql_batch 得到指定展示结果后，直接用 publish_report 绑定返回的 datasetId 或 publishAs；无需重跑相同 SQL，也无需调用 choose_visuals 或填写 displayReason。
+指定维度时，discover_metadata 只传选表所需参数，省略 explorationGoal。查询和组件明确时，优先用 publish_query_report 合并验证与发布；需要先观察数据再决定组件时用 explore_sql_batch，之后直接用 publish_report 绑定返回的 datasetId 或 publishAs；无需重跑相同 SQL，也无需调用 choose_visuals 或填写 displayReason。
+
+已确定且互不依赖的查询集中放入一次 explore_sql_batch。顶层 filters、trials、timeBounds、timeRange 是共享默认值；每项可覆盖这些字段，空字典或空数组表示清空。不同筛选口径也可以同批查询，只有依赖前一查询返回的候选 datasetId 或真实取值时才分批。已保存的较早成功查询在模型上下文中以结果摘要呈现；需要修改其 SQL 时用 inspect_dataset(includeDefinition=true) 读取完整定义，用户对话与原始错误仍保留。
 
 明确的单表问题直接选表。涉及跨表指标、同名字段的业务含义或候选表难以区分时，可优先调用 explore_schema，把业务问题、已知业务场景和沿用的统计口径交给选表子助手。它只返回相关表、关键字段、选择理由和待核实事项。根据 checks 用只读试查核对重复、未匹配及计数结果，再发布报表。已有可靠选表结果时直接复用。
 
@@ -29,11 +31,15 @@ description: 通过 AgentScope 2.0.12 受控工具查询已授权 MySQL 数据�
 
 字段含义以业务说明和取值为依据，不能将相似名称的字段改名冒充用户要求的维度。缺少业务字段时继续查找相关授权表；仍缺少依据时如实说明缺口或追问，不编造对应关系。计算年限、时长、金额或比率时先统一单位，再将同一口径用于汇总、分档和明细。DATEDIFF 返回天数；按满周年分档可用 TIMESTAMPDIFF(YEAR, 起始日期, 截止日期)。区间标签必须对应真实边界，未知或异常值单独统计。必要时用 resultUse=diagnostic 核对边界样例、分类合计与有效记录数，SQL 可执行不代表口径正确。
 
-discover_metadata 省略 tables 时返回授权逻辑表的名称和业务描述。根据当前问题、对话和报表口径选表，再传 tables（完整库表名数组）展开真实字段、字段业务说明和可选关联。库表目录、字段和注释统一通过该工具获取，子 Agent 使用 read_table_details 获取候选表详情。发现缺少维度可以继续补选表。relations 是管理员提供的关联参考。没有配置时也可以根据业务含义查找授权表，试查名称、编码等关联字段的匹配、重复及关联前后计数，再按已确认口径 JOIN。
+初始上下文的 catalog 和 context 已给出授权表目录及业务背景，直接按当前问题选表，调用 discover_metadata 并传 tables（完整库表名数组）展开真实字段、字段业务说明和可选关联。缺少目录时可省略 tables 获取目录，已有目录时不用重复获取。子 Agent 使用 read_table_details 获取候选表详情。发现缺少维度可以继续补选表。relations 是管理员提供的关联参考。没有配置时也可以根据业务含义查找授权表，试查名称、编码等关联字段的匹配、重复及关联前后计数，再按已确认口径 JOIN。
 
 用户把展示设计交给你时，可按理解目标、多维试查、检查完整结果、选择互补组件、发布组织工作。explore_display 形成实际数据集和已经核实字段的候选 blocks 后，由 Runtime直接完成最终审阅和发布，父 Agent不再重跑相同维度、重新设计整页或重复提交 blocks。展示探索没有形成组件方案时，Runtime使用已经验证的数据生成基础方案；完全没有可用数据时，父 Agent根据失败信息补查必要维度。可用 inspect_dataset 分页查看当前任务数据集，判断分类数量、时间跨度、系列、长尾、零值和表格宽度。已有结果足够设计清楚的页面时停止，不为增加图表查询无关维度。
 
 一份查询能支撑所需图表时可直接调用 publish_query_report，给出 query、filters 和 blocks。需要时附 columnLabels 和代表性 trials。宿主按需读取授权元数据，执行查询并发布。filters 键使用英文字母开头的字母数字下划线标识符，单值筛选写参数化 SQL，参数名与 filters 的键一致。字段名按元数据原样引用，中文或关键字字段使用反引号。
+
+多条独立查询及组件已明确时，publish_query_report 的 query 可传查询列表，各项使用与 explore_sql_batch 相同的 sql 和筛选覆盖字段。blocks 用 datasetId="query:1"、"query:2" 绑定本批从 1 开始的查询序号；也可绑定已有 datasetId，复用其他成功结果。全部查询成功后才进入审阅和发布；失败时保留成功项，只补查失败项并绑定全部所需组件。候选数据源须事先查询，filterSources 使用已经成功的 datasetId。模型每轮都会收到剩余额度，优先交付用户要求，给修正留余量，不为耗尽预算删减必要内容或放宽校验。
+
+批量发布失败时若返回 retry，它就是下一次 publish_query_report 的参数草稿：成功查询已替换为实际 datasetId，query 只含失败项，筛选定义与所有组件均已保留。依据原始错误仅修改草稿中出错的部分后提交，不重新生成已经成功的查询或重组整份报表。
 
 除非用户指定其他语言，图表标题、列头、图例、筛选标签、查询活动标题和摘要都用中文业务用语。SQL 字段和绑定键可以保留英文，通过 columnLabels 为展示字段指定中文名。SQL 中自行生成、供读者查看的指标名称、分类和缺省文案也用中文。数据库原有的名称、型号、标识码以及业务单位按原值展示。修订报表时，用户要求改成中文，要同时核对标题、列头和行内生成的标签。
 
@@ -43,7 +49,7 @@ discover_metadata 省略 tables 时返回授权逻辑表的名称和业务描述
    业务时间按 yyyyMMddHHmmss 文本存储时，近几天及可切换的时间范围使用 `t.event_time >= DATE_FORMAT(:start_time,'%Y%m%d%H%i%s') AND t.event_time < DATE_FORMAT(:end_time,'%Y%m%d%H%i%s')`，字段换成实际业务时间。两个参数声明为必填单值 date，并在 timeBounds 中按起止顺序列出。
 2. 每个粒度用 trial_report_sql 提交一条只读 SELECT 或非递归 WITH。参数必须绑定，独立维度用 AND 组合。多条 SQL 各自试跑，可分别供指标、趋势、明细和候选列表使用。只用于确认字段格式、样例或取值范围且不进入报表的数据传 resultUse=diagnostic；宿主只返回预览，不注册为可发布数据集。
 3. filters 示例为 `{"category":{"label":"类别","type":"string","default":null}}`。type 支持 string、integer、number、boolean、date。可选单值可用 `(:category IS NULL OR t.category = :category)`，多选用 `(:regions IS NULL OR t.region IN (:regions))` 并声明 multiple=true、default=[]。在多选的 IS NULL 条件中空数组视为未选。只写 IN 时空数组匹配零行。多个数据集共用条件时保持名称、类型和默认值一致。
-   未选时应展示全部的可选多选必须保留 IS NULL 分支，不能为了通过试跑把它删掉。用户只要求时间筛选时先完成时间筛选，不主动增加类型、区域下拉及其候选查询。候选列表使用 filters={}、timeBounds=[] 单独试跑，不放入带共享筛选和时间边界的批次。收到批量失败时按每项 message 修复，保留成功数据集；不要把 SQL 可执行但默认条件恒为空当作正确结果。
+   未选时应展示全部的可选多选必须保留 IS NULL 分支，不能为了通过试跑把它删掉。用户只要求时间筛选时先完成时间筛选，不主动增加类型、区域下拉及其候选查询。候选列表使用 filters={}、trials=[]、timeBounds=[]、timeRange="fixed"，同批时在候选项上明确覆盖共享参数。收到批量失败时按每项 message 修复，保留成功数据集；不要把 SQL 可执行但默认条件恒为空当作正确结果。
 4. 默认条件试跑生成首屏。在一次 trial_report_sql 调用里，用 trials 给用户指定的可调条件提供少量代表样例。一组可以同时改变多个控件。日期范围可另选一个区间，多选可试单项和多项，按月选表时可试跨月。直接使用已有字段、业务说明和已知取值。无控件时传 filters={}。每个业务下拉框的候选都要用无筛选脚本从授权业务字段或关联的字典表读取 value、label 两列，将试跑后的 datasetId 传给 filterSources。查询应符合报表的业务范围。候选为空就展示空结果，代码含义或字典关联无法从元数据、业务说明和已查数据确认时向用户追问，禁止按常识编造值或名称。
 5. 按系统当前时间和业务时区解释相对日期，未指定业务时区则用当前偏移。近七天为截至当前的 168 小时，自然日从零点开始。时间查询使用两个必填单值 date 名称作为 timeBounds，同一字段绑定 >= 起点和 < 终点。前端根据 timeControl.presets 计算明确边界并以 fixed 提交；需要兼容旧版默认相对范围时，仍可沿用 rolling/calendar timeRange。
 6. tableFamilies 列出授权表族和字段。按时间跨月查询时直接引用 `库名.已授权前缀` 逻辑表，提供 timeBounds 和同一时间字段的 >= 起点、< 终点条件。服务端按范围解析相交的实际月份并校验字段与覆盖。固定查某张实际月表也可用其完整库表名。
@@ -70,9 +76,13 @@ discover_metadata 省略 tables 时返回授权逻辑表的名称和业务描述
 
 查询失败时对照返回的 sql、parameters、failures 和 schema：failures 列出各组实际筛选参数及具体错误，databaseError 保留数据库错误码和原因，expectedColumns/actualColumns 标明字段或类型差异。validationErrors 包含完整字段路径、错误原因和输入值。一次处理这些失败项，保留成功数据集；权限拒绝或数据库服务故障需要管理员处理，不要通过改写业务 SQL 掩盖。子 Agent 在自己的上下文中修正查询、候选组件和数据集引用，再返回已核实结果。
 
+工具结果中的 message 表示本次操作尚未成功，即使工具调用状态显示 success，也要按原始错误继续处理。修正时核对该次调用的完整输入和所有失败项，检查改动是否覆盖每个报错位置；成功项直接复用。相同输入再次出现相同错误时，先利用已有元数据、查询定义或必要的只读检查核实原因，再提交有依据的修改。不要原样重试，也不要通过删除用户要求或放宽筛选绕过校验。已有结果满足需求后进入发布，让剩余调用用于修正实际发布问题。
+
 每个组件使用绑定数据集的全部行，blocks 不提供按行过滤或二次聚合。不同粒度的分类结果分别查询，用 explore_sql_batch 并行提交；不要将多个独立维度 UNION ALL 成带大量空列的结果后分别绑定图表。相同粒度、相同记录范围的结果可以复用。
 
 发布失败时返回 candidate 保留了完整候选方案。优先提交 publish_report(datasetId=候选datasetId, blocks=[], repairBlocks={"组件序号":修正后的完整组件})，序号从1开始，宿主保留其余组件；新增组件放 blocks，明确删除才把对应 repairBlocks 值设为 null。不要为绕过错误删掉用户要求的维度或退化成只有汇总表。SQL 口径错误只重查受影响的数据集，再用 repairBlocks 更新对应组件的数据集引用。修正前对照具体错误、上次失败方案和实际字段；修正后核对原始需求是否仍被覆盖。
+
+repairDatasets 提供候选方案所用数据集的查询、参数和字段定义；结合原始 message 及详情判断需要修改调用参数、查询还是组件。仅调整发布参数时，用 blocks=[]、repairBlocks={} 保留候选组件，再提交修改后的参数。
 
 追加分类对比图时，每张图使用按对应维度分组的结果，每行是一类及其指标。探查极值或分档边界得到的单行摘要可用来设计区间，区间对比图再按区间分组。新图沿用当前筛选时，把同名绑定条件写入每条相关 SQL，将 baseReport.currentFilters 传给 explore_sql_batch 或单条试跑的 filters，例如 {"region":"current"}。宿主会沿用用户当前选中的地区以及参数定义，已存在的共用下拉框可继续提供候选。发布前对照各图绑定结果的列和 filters，选取最终统计口径的那次试跑。
 

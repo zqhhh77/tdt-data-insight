@@ -1,4 +1,7 @@
+from contextlib import aclosing
+
 from agentscope.agent import Agent, InjectionConfig, ModelConfig, ReActConfig
+from agentscope.event import ToolCallStartEvent, ToolResultEndEvent
 from agentscope.message import UserMsg
 from agentscope.state import AgentState, Task
 from agentscope.tool import TaskCreate, TaskGet, TaskList, TaskUpdate, Toolkit
@@ -120,18 +123,33 @@ async def plan_report(runtime, instruction, policy, state, *, base_report=False)
             injection_config=InjectionConfig(timezone=runtime.settings.time_zone.key),
             react_config=ReActConfig(max_iters=5),
         )
-        await agent.reply(
-            UserMsg(
-                name="ReportRuntime",
-                content=dumps(
-                    {
-                        "instruction": instruction,
-                        "availableBusinessObjects": policy.catalog(),
-                        "businessContext": policy.context,
-                    }
-                ),
+        pending = set()
+        async with aclosing(
+            agent.reply_stream(
+                UserMsg(
+                    name="ReportRuntime",
+                    content=dumps(
+                        {
+                            "instruction": instruction,
+                            "availableBusinessObjects": policy.catalog(),
+                            "businessContext": policy.context,
+                        }
+                    ),
+                )
             )
-        )
+        ) as stream:
+            async for event in stream:
+                if isinstance(event, ToolCallStartEvent):
+                    pending.add(event.tool_call_id)
+                elif isinstance(event, ToolResultEndEvent):
+                    pending.discard(event.tool_call_id)
+                    capabilities = {task.metadata.get("capability") for task in agent.state.tasks_context.tasks}
+                    if (
+                        not pending
+                        and {"review", "publish"} <= capabilities
+                        and capabilities & {"direct_query", "display_exploration"}
+                    ):
+                        break
         state.tasks_context.tasks = [task.model_copy(deep=True) for task in agent.state.tasks_context.tasks]
         return await normalize_plan(state)
     except Failure:

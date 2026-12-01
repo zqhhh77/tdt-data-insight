@@ -55,6 +55,11 @@ class Probe(Strict):
 class BatchProbe(Probe):
     baseDatasetId: str | None = None
     resultUse: Literal["report", "diagnostic"] = "report"
+    filters: dict[str, ReportFilter | Literal["current"]] | None = None
+    trials: list[dict] | None = None
+    timeBounds: list[str] | None = None
+    timeRange: TimeRange | None = None
+    filterSources: dict[str, str] | None = None
 
 
 class ValidationProbe(Probe):
@@ -183,6 +188,7 @@ class Runtime:
         self.probes = {}
         self.failed_activities = {}
         self.tool_needs_correction = False
+        self.query_retry_ready = False
         self.tool_corrections = {}
         self.child_tool_failures = {}
         self.tool_usage = 0
@@ -197,6 +203,7 @@ class Runtime:
         self.active_tool_activities = {}
         self.plan_activities = {}
         self.pending_report = None
+        self.review_cache = None
 
     def guard(self):
         with self.store.db() as db:
@@ -355,7 +362,12 @@ class Runtime:
             try:
                 number = self.consume("tool", budget_scope)
                 with operation("工具调用", tool=fn.__name__, call=number, budgetScope=budget_scope) as info:
-                    result = await fn(*args, **kwargs)
+                    try:
+                        result = await fn(*args, **kwargs)
+                    except Failure as error:
+                        if error.code != 400 and not isinstance(error, QueryDefinitionError):
+                            raise
+                        result = {"message": error.message, **error.details}
                     needs_correction = (
                         "message" in result
                         and "reportId" not in result
@@ -366,9 +378,14 @@ class Runtime:
                         self.child_tool_failures[budget_scope].append(result)
                     if budget_scope == "parent":
                         self.tool_needs_correction = needs_correction
+                        self.query_retry_ready = needs_correction and bool(result.get("retry"))
                     if needs_correction:
                         info["outcome"] = "需调整"
-                        if fn.__name__ in {"trial_report_sql", "publish_report", "publish_query_report"}:
+                        if "message" in result and fn.__name__ in {
+                            "trial_report_sql",
+                            "publish_report",
+                            "publish_query_report",
+                        }:
                             info["reason"] = result["message"][:300]
                     self.finish_activity(
                         activity,
@@ -420,14 +437,22 @@ class Runtime:
 
     def report_tools(self, tools):
         remaining_tools = self.settings.tool_calls - self.tool_usage
+        # 首次发布提前到预算末段，为候选查询、重新绑定和再次发布留出调用。
+        publication_due = (
+            self.datasets
+            and self.pending_report is None
+            and (self.model_usage >= max(2, self.settings.model_calls - 3) or remaining_tools <= 4)
+        )
         display_task_active = (
             self.conversation is not None and plan_approach(self.conversation) == "display_exploration"
         )
         allowed = None
-        if remaining_tools <= 1 or self.model_usage >= self.settings.model_calls:
-            allowed = {"request_clarification", "publish_report" if self.datasets else "publish_query_report"}
+        if publication_due or remaining_tools <= 1 or self.model_usage >= self.settings.model_calls:
+            allowed = {"request_clarification", "publish_query_report", "publish_report"}
             if self.original:
                 allowed.add("revise_filter_controls")
+        elif self.pending_report is not None:
+            allowed = None
         elif display_task_active and not self.original and not self.display_attempted and not self.datasets:
             allowed = {"explore_display", "request_clarification"}
         elif self.display_fallback_active:
@@ -451,22 +476,6 @@ class Runtime:
                 continue
             if fn["name"] in {"choose_visuals", "publish_report"} and not self.datasets:
                 continue
-            if self.probes and fn["name"] == "publish_report":
-                catalog = [
-                    {
-                        "datasetId": f"Q{i}",
-                        "purpose": probe["question"],
-                        "columns": list(self.datasets[key]["columns"]),
-                        "filters": list(self.datasets[key].get("parameters", {})),
-                        "returnedRows": self.datasets[key].get("returnedRows"),
-                    }
-                    for i, (key, probe) in enumerate(self.probes.items(), 1)
-                ]
-                description = fn.get("description", "") + (
-                    " 可用下列 Q 编号和对应字段名，多个组件可复用同一数据集。"
-                    "对照字段、筛选参数和统计粒度绑定图表。已验证数据集：" + dumps(catalog)
-                )
-                tool = {**tool, "function": {**fn, "description": description}}
             offered.append(tool)
         return offered
 
@@ -509,8 +518,8 @@ class Runtime:
         if self.exploration_goal:
             return dict(view, nextStep="围绕用户要求验证问题，所需数据齐备即可发布。用户委托自由探索时可再选择维度。")
         next_step = (
-            "单次统计可直接 publish_query_report。已指定多个对比维度时，只对缺少的结果用 "
-            "explore_sql_batch 并行查询，再复用 datasetId 发布。"
+            "查询和组件已明确时可用 publish_query_report 一次验证并发布，query 支持独立查询列表。"
+            "需要先检查数据形态时用 explore_sql_batch，再复用 datasetId 发布。"
         )
         return dict(view, nextStep=next_step)
 
@@ -678,8 +687,10 @@ class Runtime:
     def dataset_id(self, value):
         return {f"Q{i}": key for i, key in enumerate(self.probes, 1)}.get(value, value)
 
-    async def inspect_dataset(self, datasetId: str, offset: int = 0, limit: int = 50) -> dict:
-        """分页读取当前任务已验证的数据集，用于比较维度和检查图表展示。"""
+    async def inspect_dataset(
+        self, datasetId: str, offset: int = 0, limit: int = 50, includeDefinition: bool = False
+    ) -> dict:
+        """分页读取已验证的数据集。修改查询时传 includeDefinition=true，获取完整查询和筛选定义。"""
         if offset < 0 or not 1 <= limit <= 50:
             return {"message": "offset 必须大于等于0，limit 必须在1至50之间。"}
         datasetId = self.dataset_id(datasetId)
@@ -688,7 +699,7 @@ class Runtime:
             return {"message": "只能读取当前任务已经验证的数据集。"}
         rows = data.get("rows", [])
         page = rows[offset : offset + limit]
-        return {
+        result = {
             "datasetId": datasetId,
             "columns": data["columns"],
             "offset": offset,
@@ -697,6 +708,12 @@ class Runtime:
             "truncated": data.get("truncated", False),
             "rows": page,
         }
+        if includeDefinition:
+            source = self.store.dataset_scripts(data, load=True) if data.get("scriptPath") else data
+            result["definition"] = {
+                key: value for key, value in source.items() if key not in {"rows", "queryRef", "generatedAt"}
+            }
+        return result
 
     async def validate_with_subagents(self, validations: list[ValidationProbe]) -> dict:
         """最多派发两个独立子 Agent，并行验证各自的 SQL、筛选定义和代表性样例。"""
@@ -868,7 +885,7 @@ class Runtime:
         timeBounds: list[str] | None = None,
         timeRange: TimeRange | None = None,
     ) -> dict:
-        """并行试查共用筛选的 SQL。trials 示例 [{"start_date":"2023-11-18","end_date":"2023-11-19"}]，键是参数名。固定时间范围传 timeRange="fixed"。仅用于核对格式的项传 resultUse=diagnostic。无筛选候选查询单独用 trial_report_sql，不混入带共享参数的批次。续改可传 baseDatasetId，返回 replaceDatasets。"""
+        """一次并行试跑多条独立 SQL。顶层参数是共享默认值；每项可用 filters、trials、timeBounds、timeRange 覆盖，空字典或空数组明确清空。候选查询可用 filters={}、trials=[]、timeBounds=[]、timeRange="fixed"。filterSources 只能引用此前成功的数据集。有依赖的查询分批提交。续改可传 baseDatasetId，返回 replaceDatasets。"""
         if not probes:
             return {"message": "请提交至少一条查询。"}
         try:
@@ -887,7 +904,7 @@ class Runtime:
             return {"message": "baseDatasetId 须引用基础版本中互不重复的数据集。"}
 
         def probe_key(probe):
-            return probe.sql, probe.resultUse
+            return json.dumps(probe.model_dump(exclude={"purpose", "baseDatasetId"}), sort_keys=True)
 
         unique = {probe_key(probe): probe for probe in probes}
         if self.authorized_tables is None:
@@ -903,25 +920,21 @@ class Runtime:
         async def run_queries():
             for key, item in pending:
                 options = {"purpose": item.purpose}
+                for name, default in (("trials", trials), ("timeBounds", timeBounds), ("timeRange", timeRange)):
+                    value = getattr(item, name)
+                    value = default if value is None else value
+                    if value is not None:
+                        options[name] = value
+                if item.filterSources is not None:
+                    options["filterSources"] = item.filterSources
                 if item.resultUse == "diagnostic":
                     options["resultUse"] = "diagnostic"
-                if trials is None and timeBounds is None and timeRange is None:
-                    result = await self._run_trial(
-                        activities[key],
-                        item.sql,
-                        filters or {},
-                        **options,
-                    )
-                else:
-                    result = await self._run_trial(
-                        activities[key],
-                        item.sql,
-                        filters or {},
-                        trials,
-                        timeBounds,
-                        timeRange,
-                        **options,
-                    )
+                specs = (
+                    filters or {}
+                    if item.filters is None
+                    else {name: spec if spec == "current" else spec.model_dump() for name, spec in item.filters.items()}
+                )
+                result = await self._run_trial(activities[key], item.sql, specs, **options)
                 compact = {k: v for k, v in result.items() if k != "nextStep"}
                 if item.baseDatasetId:
                     compact.pop("preview", None)
@@ -1215,7 +1228,7 @@ class Runtime:
 
     async def publish_query_report(
         self,
-        query: str,
+        query: str | list[BatchProbe],
         filters: dict[str, ReportFilter | Literal["current"]],
         blocks: list[Block],
         columnLabels: dict[str, str] | None = None,
@@ -1227,36 +1240,104 @@ class Runtime:
         replaceBlocks: list[BlockNumber] | None = None,
         filterSources: dict[str, str] | None = None,
         additionalTimePresets: list[TimePreset] | None = None,
+        summary: str | None = None,
+        displayReason: str = "",
     ) -> dict:
-        """试跑一条新 SQL 并发布该查询的组件。已有 datasetId 或多个数据集时直接用 publish_report，保留组件的 datasetId。additionalTimePresets 只填写用户明确追加的时间快捷项。filterSources 引用独立候选 SQL 的 datasetId。多选用 IN (:名称)，月表可引用库名.表族前缀并声明 timeBounds。"""
+        """验证新 SQL 并发布。query 为字符串时组件省略 datasetId；多条独立查询传列表（每项 sql，可覆盖 filters/trials/timeBounds/timeRange/filterSources），组件用 datasetId=query:1、query:2 绑定本批第1、2条，也可保留已有 datasetId。所有查询成功才发布；失败时返回 retry 参数草稿，保留成功数据集及全部组件，仅需修正失败项后提交。全部数据已有时用 publish_report。filterSources 只引用此前成功的数据集。additionalTimePresets 只填写用户明确追加项。"""
         try:
             parsed = TypeAdapter(list[Block]).validate_python(blocks)
             specs = TypeAdapter(dict[str, ReportFilter | Literal["current"]]).validate_python(filters)
             specs = {name: spec if spec == "current" else spec.model_dump() for name, spec in specs.items()}
+            if not isinstance(query, str):
+                query = TypeAdapter(list[BatchProbe]).validate_python(query)
         except ValidationError as error:
             return {
                 "message": "请按工具定义修正筛选项或图表的字段。",
                 "validationErrors": json.loads(error.json(include_url=False, include_context=False)),
             }
-        if not parsed or any(block.datasetId is not None for block in parsed):
+        if not parsed or (isinstance(query, str) and any(block.datasetId is not None for block in parsed)):
             return {
                 "message": "此工具只发布一条新查询的组件。已有 datasetId 的组件请保留绑定，改用 publish_report；不要删除已验证的数据集引用或重跑查询。单条新查询需提交非空 blocks，并省略其 datasetId。"
             }
-        trial = await self.trial_report_sql(query, specs, trials, timeBounds, timeRange, filterSources)
-        if "datasetId" not in trial:
-            return trial
-        dataset_id = trial["datasetId"]
-        dataset = self.datasets[dataset_id]
-        summary = refresh_summary(
-            None,
-            {},
-            {dataset_id: dataset},
-            definition={
-                "dataset": dataset,
-                "blocks": [b.model_dump(exclude_none=True) for b in parsed],
-                "columnLabels": columnLabels or {},
-            },
-        )
+        if isinstance(query, str):
+            trial = await self.trial_report_sql(query, specs, trials, timeBounds, timeRange, filterSources)
+            if "datasetId" not in trial:
+                return trial
+            dataset_id = trial["datasetId"]
+            summary = refresh_summary(
+                summary,
+                {},
+                {dataset_id: self.datasets[dataset_id]},
+                definition={
+                    "dataset": self.datasets[dataset_id],
+                    "blocks": [b.model_dump(exclude_none=True) for b in parsed],
+                    "columnLabels": columnLabels or {},
+                },
+            )
+        else:
+            references = {f"query:{index}" for index in range(1, len(query) + 1)}
+            if not query or any(item.resultUse != "report" or item.baseDatasetId for item in query):
+                return {"message": "发布批次须包含新报表查询；诊断或基础版本换源请先用 explore_sql_batch。"}
+            if any(
+                block.datasetId not in references and self.dataset_id(block.datasetId) not in self.datasets
+                for block in parsed
+            ):
+                return {"message": "批量发布的每个组件须绑定 query:1、query:2 等本批查询序号，或已有 datasetId。"}
+            query = [
+                item.model_copy(update={"filterSources": filterSources})
+                if item.filterSources is None and filterSources is not None
+                else item
+                for item in query
+            ]
+            trial = await self.explore_sql_batch(query, specs, trials, timeBounds, timeRange)
+            results = trial.get("results", [])
+            if len(results) != len(query):
+                return trial
+            if any("datasetId" not in item or "message" in item for item in results):
+                retry_queries, bindings = [], {}
+                for index, (probe, item) in enumerate(zip(query, results), 1):
+                    if "datasetId" in item and "message" not in item:
+                        bindings[f"query:{index}"] = item["datasetId"]
+                    else:
+                        retry_queries.append(probe.model_dump(mode="json", exclude_none=True, exclude_defaults=True))
+                        bindings[f"query:{index}"] = f"query:{len(retry_queries)}"
+                retry = dict(
+                    query=retry_queries,
+                    filters=specs,
+                    blocks=[
+                        block.model_copy(
+                            update={"datasetId": bindings.get(block.datasetId, block.datasetId)}
+                        ).model_dump(exclude_none=True, exclude_unset=True)
+                        for block in parsed
+                    ],
+                    **{
+                        name: value
+                        for name, value in dict(
+                            columnLabels=columnLabels,
+                            trials=trials,
+                            timeBounds=timeBounds,
+                            timeRange=timeRange,
+                            controls=controls,
+                            only=only,
+                            replaceBlocks=replaceBlocks,
+                            additionalTimePresets=additionalTimePresets,
+                            summary=summary,
+                            displayReason=displayReason,
+                        ).items()
+                        if value is not None
+                    },
+                )
+                return {
+                    **trial,
+                    "retry": retry,
+                    "nextStep": "本批未发布。retry 已保留成功数据集和全部组件，只包含失败查询；依据原始错误修正 retry.query 后，直接作为 publish_query_report 参数提交。",
+                }
+            bindings = {f"query:{index}": item["datasetId"] for index, item in enumerate(results, 1)}
+            parsed = [
+                block.model_copy(update={"datasetId": bindings.get(block.datasetId, block.datasetId)})
+                for block in parsed
+            ]
+            dataset_id = results[0]["datasetId"]
         result = await self.publish_report(
             dataset_id,
             parsed,
@@ -1265,10 +1346,11 @@ class Runtime:
             controls,
             only,
             replaceBlocks,
+            displayReason=displayReason,
             additionalTimePresets=additionalTimePresets,
         )
         if "reportId" not in result:
-            return {**trial, **result, "nextStep": "数据集已就绪。用此 datasetId 调用 publish_report 修正展示。"}
+            return {**trial, **result, "nextStep": "数据集已就绪。保留 datasetId，用 publish_report 修正展示。"}
         return result
 
     def _current_filters(self):
@@ -1393,6 +1475,22 @@ class Runtime:
     async def _review_presentation(self, summary, blocks, labels, datasets, filter_layout, analysis):
         if self.conversation is None:
             return None
+        _, policy = self.guard()
+        review_key = dumps(
+            [
+                self.task.get("payload"),
+                self.original,
+                policy.model_dump(mode="json"),
+                summary,
+                blocks,
+                labels,
+                datasets,
+                filter_layout,
+                analysis,
+            ]
+        )
+        if self.review_cache is not None and self.review_cache[0] == review_key:
+            return self.review_cache[1].model_copy(deep=True)
         scope = f"review-{self.task_id}"
 
         async def read_dataset(datasetId: str, offset: int = 0, limit: int = 50) -> dict:
@@ -1411,7 +1509,6 @@ class Runtime:
         )
         agent_status = "failed"
         try:
-            _, policy = self.guard()
             sources = {
                 key: self.store.dataset_scripts(data, load=True) if data.get("scriptPath") else data
                 for key, data in datasets.items()
@@ -1517,7 +1614,9 @@ class Runtime:
             self.guard()
             if reply.structured_output:
                 agent_status = "succeeded"
-                return PresentationReview.model_validate(reply.structured_output)
+                review = PresentationReview.model_validate(reply.structured_output)
+                self.review_cache = (review_key, review.model_copy(deep=True))
+                return review
         except Failure as error:
             self.guard()
             logger.warning("taskId=%s 最终展示审阅不可用 error=%s", self.task_id, error.message)
@@ -1556,44 +1655,43 @@ class Runtime:
     def _publication_feedback(self, message, **details):
         logger.warning("taskId=%s 发布需修正 reason=%s", self.task_id, message)
         query_issues = [item for item in details.get("review", {}).get("issues", []) if item.get("target") == "query"]
-        if query_issues:
-            blocks = (self.pending_report or {}).get("blocks", [])
-            affected = set()
-            for issue in query_issues:
-                key = issue.get("datasetId")
-                index = issue.get("block")
-                if key is None and index and 1 <= index <= len(blocks):
-                    key = blocks[index - 1].get("datasetId")
-                if key in self.datasets:
-                    affected.add(key)
-            if not affected:
-                affected.update(block.get("datasetId") for block in blocks)
-            definitions = {}
-            for key in affected:
-                if key not in self.datasets:
-                    continue
-                data = self.datasets[key]
-                data = self.store.dataset_scripts(data, load=True) if data.get("scriptPath") else data
-                definitions[key] = {
-                    name: data[name]
-                    for name in (
-                        "script",
-                        "sql",
-                        "filters",
-                        "parameters",
-                        "timeBounds",
-                        "timeRange",
-                        "filterSources",
-                        "columns",
-                    )
-                    if name in data
-                }
+        blocks = (self.pending_report or {}).get("blocks", [])
+        affected = set()
+        for issue in query_issues:
+            key = issue.get("datasetId")
+            index = issue.get("block")
+            if key is None and index and 1 <= index <= len(blocks):
+                key = blocks[index - 1].get("datasetId")
+            if key in self.datasets:
+                affected.add(key)
+        if not affected:
+            affected.update(block.get("datasetId") for block in blocks)
+        definitions = {}
+        for key in affected:
+            if key not in self.datasets:
+                continue
+            data = self.datasets[key]
+            data = self.store.dataset_scripts(data, load=True) if data.get("scriptPath") else data
+            definitions[key] = {
+                name: data[name]
+                for name in (
+                    "script",
+                    "sql",
+                    "filters",
+                    "parameters",
+                    "timeBounds",
+                    "timeRange",
+                    "filterSources",
+                    "columns",
+                )
+                if name in data
+            }
+        if definitions:
             details["repairDatasets"] = definitions
         return {
             "message": message,
             **details,
             "candidate": self.pending_report,
-            "nextStep": "保留候选中的正确组件和已验证数据。用 repairBlocks 按候选序号局部修正，blocks=[]；新增组件放 blocks。SQL 问题只重查受影响的数据集，再修正对应组件的数据集引用。",
         }
 
     async def publish_report(
@@ -1656,7 +1754,7 @@ class Runtime:
                 validationErrors=json.loads(error.json(include_url=False, include_context=False)),
             )
         except Failure as error:
-            return self._publication_feedback(error.message)
+            return self._publication_feedback(error.message, **error.details)
         self.pending_report = dict(
             datasetId=datasetId,
             blocks=[
@@ -1828,7 +1926,7 @@ class Runtime:
         except Failure as error:
             if error.code != 400:
                 raise
-            return self._publication_feedback(error.message)
+            return self._publication_feedback(error.message, **error.details)
 
     async def request_clarification(self, question: str) -> dict:
         """现有信息不足以确定业务口径时，可向用户提问并等待回答。"""
@@ -1951,7 +2049,7 @@ class Runtime:
                 context["baseReport"]["timeRange"] = self.original["timeRange"]
             if "timePresets" in self.original:
                 context["baseReport"]["timePresets"] = self.original["timePresets"]
-        context["allowedFunctions"] = self.allowed_functions
+        context.update(catalog=policy.catalog(), context=policy.context, allowedFunctions=self.allowed_functions)
         turn = UserMsg(name="user", content=dumps(context))
         try:
             while True:

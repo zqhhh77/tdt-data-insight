@@ -3,6 +3,7 @@ import time
 from contextlib import aclosing
 
 from agentscope.credential import OpenAICredential
+from agentscope.message import TextBlock, UserMsg
 from agentscope.model import OpenAIChatModel
 from openai import BadRequestError
 
@@ -48,9 +49,91 @@ class BudgetedModel(OpenAIChatModel):
         self.missing_tool_call = False
         super().__init__(**kwargs)
 
+    def request_messages(self, messages):
+        compact = self._compact_query_messages(messages)
+        if self.budget_scope != "parent" or not hasattr(self.runtime, "report_tools"):
+            return compact
+        return [
+            *compact,
+            UserMsg(
+                name="host",
+                content=(
+                    f"本次任务剩余模型调用 {max(0, self.runtime.settings.model_calls - self.runtime.model_usage)} 次（包含本轮），"
+                    f"工具调用 {max(0, self.runtime.settings.tool_calls - self.runtime.tool_usage)} 次。"
+                    "优先完成用户要求的全部内容；复用成功数据集，独立查询合批，"
+                    "优先用可用工具合并验证与发布。"
+                    "为错误修正留出余量，不追加无关探索，也不要为赶次数省略用户要求。"
+                ),
+            ),
+        ]
+
+    def _compact_query_messages(self, messages):
+        datasets = getattr(self.runtime, "datasets", {})
+        if not datasets:
+            return messages
+        results = [block for message in messages for block in message.get_content_blocks("tool_result")]
+        calls = {block.id for message in messages for block in message.get_content_blocks("tool_call")}
+        summaries = {}
+        for block in results[:-1]:
+            if (
+                block.id not in calls
+                or block.state != "success"
+                or block.name not in {"trial_report_sql", "explore_sql_batch"}
+            ):
+                continue
+            output = block.output
+            if not isinstance(output, str):
+                if any(item.type != "text" for item in output):
+                    continue
+                output = "".join(item.text for item in output)
+            try:
+                result = json.loads(output)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(result, dict) or "message" in result:
+                continue
+            items = result.get("results", [result])
+            if not items or any(
+                not isinstance(item, dict) or "message" in item or item.get("datasetId") not in datasets
+                for item in items
+            ):
+                continue
+            summaries[block.id] = json.dumps(
+                [
+                    {
+                        **{key: value for key, value in item.items() if key != "nextStep"},
+                        **{
+                            key: datasets[item["datasetId"]][key]
+                            for key in ("filters", "parameters", "timeBounds", "timeRange", "filterSources")
+                            if key in datasets[item["datasetId"]]
+                        },
+                    }
+                    for item in items
+                ],
+                ensure_ascii=False,
+            )
+        if not summaries:
+            return messages
+        compact = []
+        for message in messages:
+            content = []
+            for block in message.get_content_blocks():
+                if block.type == "tool_call" and block.id in summaries:
+                    content.append(
+                        TextBlock(
+                            text="已验证查询；完整定义可用 inspect_dataset(includeDefinition=true) 读取。结果："
+                            + summaries[block.id]
+                        )
+                    )
+                elif block.type != "tool_result" or block.id not in summaries:
+                    content.append(block)
+            if content:
+                compact.append(message.model_copy(update={"content": content}))
+        return compact
+
     async def count_tokens(self, messages, tools=None):
         # Measure the actual provider payload without counting SDK-only thinking blocks and metadata.
-        payload = {"messages": await self.formatter.format(messages), "tools": tools or []}
+        payload = {"messages": await self.formatter.format(self.request_messages(messages)), "tools": tools or []}
         size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         return (size + 3) // 4  # SDK compression estimate only.
 
@@ -60,6 +143,8 @@ class BudgetedModel(OpenAIChatModel):
             self.consecutive_corrections += 1
             if self.consecutive_corrections > 1 or runtime.query_effort == "high":
                 return "high"
+            if runtime.query_retry_ready:
+                return "none"
             return "medium"
         self.consecutive_corrections = 0
         if not runtime.discovered:
@@ -69,6 +154,9 @@ class BudgetedModel(OpenAIChatModel):
         return "medium" if runtime.multiple_datasets else "none"
 
     async def _call_api(self, model_name, messages, tools=None, **kwargs):
+        results = messages[-1].get_content_blocks("tool_result") if messages else []
+        last = results[-1] if results else None
+        messages = self.request_messages(messages)
         number = self.runtime.consume("model", self.budget_scope)
         self.runtime.model_progress(budget_scope=self.budget_scope)
         # Report turns advance by querying, publishing or asking the user through a tool.
@@ -79,8 +167,6 @@ class BudgetedModel(OpenAIChatModel):
         if self.budget_scope == "parent" and report_runtime and not forced_tool:
             tools = self.runtime.report_tools(tools or [])
             tool_names = {t["function"]["name"] for t in tools}
-        results = messages[-1].get_content_blocks("tool_result") if messages else []
-        last = results[-1] if results else None
         clipped = self.output_limit_hit and (self.missing_tool_call or last and last.state == "error")
         if clipped:
             self.parameters = self.parameters.model_copy(
@@ -117,6 +203,11 @@ class BudgetedModel(OpenAIChatModel):
             kwargs.setdefault("reasoning_effort", "low")
         if self.budget_scope == "parent" and report_runtime:
             limit = self.runtime.settings.model_calls
+            # 最后一轮没有机会在输出截断后重试，提前使用现有纠错输出上限。
+            if number >= limit:
+                self.parameters = self.parameters.model_copy(
+                    update={"max_tokens": max(self.parameters.max_tokens, self.runtime.settings.output_tokens, 8192)}
+                )
             finishing = (
                 getattr(self.runtime, "exploration_goal", "")
                 and self.runtime.probes

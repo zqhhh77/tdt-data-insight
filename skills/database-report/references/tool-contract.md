@@ -7,11 +7,11 @@ FunctionTool 包装 Python 函数，Toolkit 仅注册以下工具。每个任务
 | discover_metadata | 可选 tables（完整库表名数组）、multipleDatasets、reasoningEffort、explorationGoal | 省略 tables 返回授权表目录，指定表时返回其真实结构、字段说明和关联。可继续补选表。声明探索目标后可批量试查并启用高思考 |
 | explore_schema | question，业务问题及已知统计口径 | 父 Agent 按需派发选表子 Agent，返回核对过的库表和字段、选择理由和待查事项。子 Agent 只可读取元数据并使用独立预算。 |
 | explore_display | question，用户要开放式设计的业务范围和效果 | 仅用于首次生成时明确委托的多维设计，返回实际 datasetId、候选 blocks、字段名称和布局理由，不发布报表或分析业务原因；已有报表的修订不提供此工具，直接复用基础版本或查询明确新增的数据 |
-| explore_sql_batch | 一组独立的 SQL，可附 purpose、baseDatasetId，并共用 filters、trials、timeBounds、timeRange | 一批计一次工具调用，按提交顺序返回结果。同批相同 SQL 共用一次试查，每个任务最多同时执行二十条；已有报表换源时返回可直接发布的 replaceDatasets |
-| inspect_dataset | datasetId，可选 offset、limit（最大 50） | 分页读取当前任务已验证数据集，供父 Agent比较维度和展示方式，不执行 SQL |
+| explore_sql_batch | 一组独立的 SQL，可附 purpose、baseDatasetId；每项可覆盖共享 filters、trials、timeBounds、timeRange，并指定 filterSources | 一批计一次工具调用，按提交顺序返回结果。同批 SQL 和筛选配置均相同才共用试查，每个任务最多同时执行二十条；已有报表换源时返回可直接发布的 replaceDatasets |
+| inspect_dataset | datasetId，可选 offset、limit（最大 50）、includeDefinition | 分页读取当前任务已验证数据集；includeDefinition=true 同时返回完整查询和筛选定义，不执行 SQL |
 | validate_with_subagents | 一至两项独立 SQL、filters、trials 和时间范围 | 两个验证子 Agent并行试跑，分别返回实际 datasetId 和核实依据，失败互不结束 |
 | choose_visuals | displayReason 说明各图的数据依据，或用 missingEvidence 记录待补查的问题 | 可选。Agent 按实际数据决定何时选图、继续探索或发布 |
-| publish_query_report | query、filters、blocks，可选 columnLabels、trials、timeBounds、timeRange、additionalTimePresets | 一份查询的脚本试跑、抽样和报表发布。时间快捷项默认显示昨天、最近3天、最近7天；用户明确要求时，additionalTimePresets 只能从工具枚举中追加。成功返回 reportId 和 version。若仅展示定义需修正，返回可复用的 datasetId |
+| publish_query_report | query（SQL 字符串或独立查询列表）、filters、blocks，可选 columnLabels、trials、timeBounds、timeRange、controls、only、filterSources、additionalTimePresets、summary、displayReason | 一次完成查询试跑、抽样、审阅及发布。列表项采用批查的筛选覆盖字段，组件用 query:1、query:2 等绑定本批查询，也可保留已有 datasetId；全部成功才发布；失败保留原始错误，并返回 retry 参数草稿，其中只含失败查询，成功数据集和全部组件绑定已保留。省略 summary 时自动生成概述，展示参数与 publish_report 同义。时间快捷项只按用户明确要求从枚举中追加 |
 | trial_report_sql | sql、filters，可选 trials、timeBounds、timeRange、filterSources | 默认条件的 queryRef、datasetId、columns、preview（最多五行）、returnedRows、truncated、generatedAt；试跑失败返回原因 |
 | publish_report | datasetId、blocks，可选 summary、columnLabels、displayReason、additionalTimePresets | reportId、version、reportUrl、downloadUrl |
 | request_clarification | question: 确认可调筛选项、默认范围或统计口径的具体业务问题，单行纯文本，最多 500 字 | waiting_input，释放槽位、保留预算 |

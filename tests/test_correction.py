@@ -13,6 +13,7 @@ from test_agent import ScriptedModel
 from server.agent.planner import install_direct_plan
 from server.agent.runtime import PresentationReview, ReviewIssue, Runtime, build_agent
 from server.config import Failure, Policy, Settings, TableMetadata
+from server.query.policy import QueryDefinitionError
 from server.query.service import QueryService
 from server.reports.sql import prepare_sql
 
@@ -63,6 +64,142 @@ async def test_partial_repair_keeps_other_datasets_and_controls():
     assert [block["kind"] for block in blocks] == ["metric", "bar", "table"]
     assert blocks[1]["datasetId"] == blocks[2]["datasetId"] == "groups"
     assert rt.reports.publish.call_args.kwargs["filter_layout"]["controls"] == {"name": "input"}
+
+
+async def test_missing_filter_source_is_corrected_by_same_agent_before_budget_runs_out():
+    rt = runtime()
+    rt.settings = Settings(_env_file=None, model_calls=12)
+    rt.model_usage = 8
+    rt.discovered = True
+    rt._review_presentation = AsyncMock(return_value=None)
+
+    def consume(kind, scope="parent"):
+        attribute = "model_usage" if kind == "model" else "tool_usage"
+        number = getattr(rt, attribute) + 1
+        limit = rt.settings.model_calls if kind == "model" else rt.settings.tool_calls
+        if number > limit:
+            raise Failure("调用次数已达上限", 409)
+        setattr(rt, attribute, number)
+        return number
+
+    rt.consume.side_effect = consume
+
+    class CorrectingModel(ScriptedModel):
+        def respond(self, request):
+            payload = json.loads(request.content)
+            offered = {tool["function"]["name"] for tool in payload["tools"]}
+            if self.calls == 0:
+                assert offered == {"publish_report"}
+            elif self.calls == 1:
+                assert "trial_report_sql" in offered
+                context = json.dumps(payload["messages"], ensure_ascii=False)
+                assert "筛选参数 name 缺少下拉候选来源，请先准备候选数据集" in context
+                assert "candidate" in context
+                assert "filterIssues" not in context and "将对应 controls 改为 input" not in context
+            return super().respond(request)
+
+    model = CorrectingModel(
+        [
+            ("publish_report", {"datasetId": "Q1", "blocks": [{"kind": "table"}], "controls": {"name": "select"}}),
+            (
+                "publish_report",
+                {"datasetId": "Q1", "blocks": [], "repairBlocks": {}, "controls": {"name": "input"}},
+            ),
+            "报表已完成",
+        ],
+        rt,
+    )
+    try:
+        agent = build_agent(rt.settings, model, [rt.wrap(rt.publish_report), rt.wrap(rt.trial_report_sql)])
+        await agent.reply(UserMsg(name="user", content="按船长分档统计渔船数量"))
+    finally:
+        await model.client.close()
+    rt.reports.publish.assert_called_once()
+    assert rt.reports.publish.call_args.kwargs["filter_layout"]["controls"] == {"name": "input"}
+    assert rt.reports.publish.call_args.args[2] == [{"kind": "table"}]
+    assert rt.model_usage == 11
+    rt.store.finish.assert_not_called()
+
+
+async def test_missing_filter_source_returns_original_error_and_candidate():
+    rt = runtime()
+    rt.datasets["totals"]["scriptPath"] = "scripts/saved.sql"
+    rt.store.dataset_scripts.side_effect = lambda data, **kwargs: dict(
+        data, script="SELECT category, total FROM vessels"
+    )
+    result = await rt.publish_report(
+        "Q1", [{"kind": "table"}, {"kind": "table", "datasetId": "Q2"}], controls={"name": "select"}
+    )
+    assert result["message"] == "筛选参数 name 缺少下拉候选来源，请先准备候选数据集"
+    assert set(result) == {"message", "candidate", "repairDatasets"}
+    assert set(result["repairDatasets"]) == {"totals", "groups"}
+    assert result["repairDatasets"]["totals"]["script"] == "SELECT category, total FROM vessels"
+    assert all("rows" not in data for data in result["repairDatasets"].values())
+    assert len(result["candidate"]["blocks"]) == 2
+    rt.reports.publish.assert_not_called()
+
+
+async def test_publication_preserves_unclassified_error_details_for_model():
+    rt = runtime()
+    rt._review_presentation = AsyncMock(return_value=None)
+    error = Failure("业务校验返回的新错误", details={"field": "custom_field", "actual": 3, "expected": 5})
+    rt.reports.publish.side_effect = error
+    result = await rt.publish_report("Q1", [{"kind": "table"}])
+    assert result == {
+        "message": error.message,
+        **error.details,
+        "candidate": rt.pending_report,
+        "repairDatasets": {"totals": {k: rt.datasets["totals"][k] for k in ("filters", "parameters", "columns")}},
+    }
+
+
+@pytest.mark.parametrize("error_type,code", [(Failure, 400), (QueryDefinitionError, 403)])
+async def test_uncaught_correctable_tool_error_reaches_same_model(error_type, code):
+    rt = runtime()
+    error = error_type("实际参数不符合约束", code, details={"actual": "wrong", "expected": "valid"})
+    calls = []
+
+    async def check_value(value: str) -> dict:
+        """校验输入。"""
+        calls.append(value)
+        if value != "valid":
+            raise error
+        return {"accepted": True}
+
+    class CorrectingModel(ScriptedModel):
+        def respond(self, request):
+            if self.calls == 1:
+                context = json.dumps(json.loads(request.content)["messages"], ensure_ascii=False)
+                assert error.message in context and "wrong" in context and "valid" in context
+                assert rt.tool_needs_correction
+                assert not rt.cancelled.is_set()
+                rt.store.finish.assert_not_called()
+            return super().respond(request)
+
+    model = CorrectingModel([("check_value", {"value": "wrong"}), ("check_value", {"value": "valid"}), "完成"], rt)
+    try:
+        await build_agent(rt.settings, model, [rt.wrap(check_value)]).reply(UserMsg(name="user", content="校验输入"))
+    finally:
+        await model.client.close()
+    assert calls == ["wrong", "valid"]
+    assert not rt.tool_needs_correction
+    rt.store.finish.assert_not_called()
+    assert "实际参数不符合约束" not in str(rt.store.activities.call_args_list)
+
+
+@pytest.mark.parametrize("code", [403, 409, 503])
+async def test_terminal_tool_failures_still_stop_task(code):
+    rt = runtime()
+    error = Failure("本次操作无法继续", code)
+
+    async def blocked() -> dict:
+        raise error
+
+    with pytest.raises(Failure) as caught:
+        await rt.wrap(blocked).call()
+    assert caught.value is error
+    assert rt.cancelled.is_set()
+    rt.store.finish.assert_called_once_with(rt.task_id, error.phase, failedTool="blocked")
 
 
 async def test_query_problem_survives_chart_patch_and_reviewer_sees_sql():
@@ -199,7 +336,8 @@ async def test_remaining_review_issue_follows_its_source_when_earlier_block_is_r
 
 
 @pytest.mark.parametrize("clipped,expected", [(False, "high"), (True, "none")])
-async def test_correction_reasoning_overrides_finishing_but_preserves_clip_recovery(clipped, expected):
+@pytest.mark.parametrize("last_turn", [False, True])
+async def test_correction_reasoning_overrides_finishing_but_preserves_clip_recovery(clipped, expected, last_turn):
     efforts = []
     output_limits = []
 
@@ -210,7 +348,7 @@ async def test_correction_reasoning_overrides_finishing_but_preserves_clip_recov
             return super().respond(request)
 
     rt = runtime()
-    rt.consume = Mock(return_value=25)
+    rt.consume = Mock(return_value=rt.settings.model_calls - (0 if last_turn else 1))
     rt.exploration_goal, rt.display_reason, rt.query_effort = "多维分析", "已经选图", "high"
     rt.tool_needs_correction = True
     model = Model(["完成"], rt)
@@ -220,8 +358,9 @@ async def test_correction_reasoning_overrides_finishing_but_preserves_clip_recov
     finally:
         await model.client.close()
     assert efforts == [expected]
-    assert model.parameters.max_tokens == (4096 if clipped else 2048)
-    assert output_limits == [4096 if clipped else 2048]
+    expected_limit = 8192 if last_turn else 4096 if clipped else 2048
+    assert model.parameters.max_tokens == expected_limit
+    assert output_limits == [expected_limit]
 
 
 def test_review_budget_uses_task_configuration():

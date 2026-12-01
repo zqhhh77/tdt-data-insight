@@ -162,7 +162,8 @@ def test_plan_activities_use_safe_fixed_descriptions():
         ([{"datasetId": "ok"}], False),
     ],
 )
-async def test_batch_failures_trigger_correction_reasoning(results, failed):
+@pytest.mark.parametrize("tool_name", ["explore_sql_batch", "publish_query_report"])
+async def test_batch_failures_trigger_correction_reasoning(results, failed, tool_name):
     runtime = Runtime(Settings(_env_file=None), Mock(), None, None, {"id": "batch-errors"}, Event())
     runtime.consume = Mock(return_value=1)
     runtime.discovered = True
@@ -170,6 +171,7 @@ async def test_batch_failures_trigger_correction_reasoning(results, failed):
     async def explore_sql_batch():
         return {"results": results}
 
+    explore_sql_batch.__name__ = tool_name
     model = ScriptedModel([], runtime)
     try:
         await runtime.wrap(explore_sql_batch).call()
@@ -200,8 +202,34 @@ def test_last_model_turn_reserves_publish_opportunity(with_data):
             "request_clarification",
         )
     ]
-    assert {tool["function"]["name"] for tool in runtime.report_tools(tools)} == {
-        "publish_report" if with_data else "publish_query_report",
+    expected = {"publish_query_report", "request_clarification"}
+    if with_data:
+        expected.add("publish_report")
+    assert {tool["function"]["name"] for tool in runtime.report_tools(tools)} == expected
+
+
+@pytest.mark.parametrize("budget", ["model", "tool"])
+def test_first_publication_leaves_room_for_repair_tools(budget):
+    runtime = Runtime(Settings(_env_file=None, model_calls=12), None, None, None, {"id": "repair-turns"}, Event())
+    runtime.datasets["d"] = {}
+    runtime.display_fallback_active = True
+    if budget == "model":
+        runtime.model_usage = 9
+    else:
+        runtime.tool_usage = runtime.settings.tool_calls - 4
+    names = {"publish_report", "publish_query_report", "trial_report_sql", "explore_sql_batch", "request_clarification"}
+    tools = [{"function": {"name": name}} for name in names]
+    assert {t["function"]["name"] for t in runtime.report_tools(tools)} == {
+        "publish_report",
+        "publish_query_report",
+        "request_clarification",
+    }
+    runtime.pending_report = {"datasetId": "d", "blocks": []}
+    assert {t["function"]["name"] for t in runtime.report_tools(tools)} == names
+    runtime.model_usage = 12
+    assert {t["function"]["name"] for t in runtime.report_tools(tools)} == {
+        "publish_report",
+        "publish_query_report",
         "request_clarification",
     }
 
@@ -341,7 +369,7 @@ def test_report_tools_follow_the_requested_work_and_available_data():
     runtime.tool_usage = runtime.settings.tool_calls - 1
     assert offered() == {"publish_query_report", "request_clarification"}
     runtime.datasets["existing"] = {}
-    assert offered() == {"publish_report", "request_clarification"}
+    assert offered() == {"publish_report", "publish_query_report", "request_clarification"}
 
     runtime.tool_usage = 0
     runtime.datasets.clear()
@@ -403,6 +431,7 @@ async def test_structured_report_plan_routes_semantics_without_keyword_matching(
     assert [task.owner for task in state.tasks_context.tasks] == ["display_explorer", "reviewer", "parent"]
     assert [task.blocked_by for task in state.tasks_context.tasks] == [[], ["1"], ["2"]]
     assert len(scopes) == 1 and scopes[0].startswith("plan-")
+    assert sum(call.args == ("model", scopes[0]) for call in runtime.consume.call_args_list) == 3
 
 
 async def test_existing_report_uses_direct_plan_without_model_call():
@@ -733,8 +762,8 @@ async def test_filter_revision_batch_validates_shared_trials_and_returns_replace
     }
     calls = []
 
-    async def trial(activity, sql, filters, trials, time_bounds, time_range, purpose):
-        calls.append((sql, filters, trials, time_bounds, time_range, purpose))
+    async def trial(activity, sql, filters, trials, timeBounds, timeRange, purpose):
+        calls.append((sql, filters, trials, timeBounds, timeRange, purpose))
         return {
             "datasetId": f"new-{sql}",
             "returnedRows": 1,
@@ -1566,6 +1595,7 @@ async def test_dataset_inspection_and_final_presentation_review():
     assert runtime.inspect_dataset.await_count == 2
 
     reports.publish.reset_mock()
+    runtime.review_cache = None
     runtime.create_child_model = lambda scope: ScriptedModel(
         [
             (
@@ -1616,6 +1646,7 @@ async def test_dataset_inspection_and_final_presentation_review():
 
     reports.publish.reset_mock()
     runtime.create_child_model = Mock(side_effect=Failure("审阅模型不可用", 503))
+    runtime.review_cache = None
     assert await runtime.publish_report(
         "daily",
         [{"kind": "line", "title": "每日趋势", "x": "date", "y": "total"}],
@@ -1747,8 +1778,12 @@ async def test_report_effort_follows_agent_choices_and_tool_corrections(kind):
             payload = json.loads(request.content)
             efforts.append(payload["reasoning_effort"])
             if self.calls == 3:
-                result = payload["messages"][-1]
-                assert result["role"] == "tool" and "summary" in result["content"] and "unexpected" in result["content"]
+                result = payload["messages"][-2]
+                assert (
+                    result["role"] == "tool"
+                    and "unknownOption" in result["content"]
+                    and "unexpected" in result["content"]
+                )
             return super().respond(request)
 
     settings = Settings(_env_file=None)
@@ -1764,7 +1799,7 @@ async def test_report_effort_follows_agent_choices_and_tool_corrections(kind):
             ("publish_query_report", {"query": "SELECT 1", "filters": {}, "blocks": [], "columnLabels": {}}),
             (
                 "publish_query_report",
-                {"query": "SELECT 1", "filters": {}, "blocks": [], "columnLabels": {}, "summary": "摘要"},
+                {"query": "SELECT 1", "filters": {}, "blocks": [], "columnLabels": {}, "unknownOption": "摘要"},
             ),
             ("discover_metadata", {"multipleDatasets": True}),
             ("discover_metadata", {"reasoningEffort": "high"}),
@@ -2116,7 +2151,7 @@ def test_terminal_tool_stream_closes_cleanly_without_another_model_call(plain_re
             system = next(message for message in payload["messages"] if message["role"] == "system")
             assert "天地通-智能表哥" in system["content"][0]["text"]
             if self.calls and plain_reply:
-                assert "request_clarification" in str(payload["messages"][-1]["content"])
+                assert "request_clarification" in str(payload["messages"][-2]["content"])
             return super().respond(request)
 
     async def run():
@@ -2132,7 +2167,7 @@ def test_terminal_tool_stream_closes_cleanly_without_another_model_call(plain_re
         store.event.side_effect = lambda db, task_id, status, *args, **kwargs: task.update(status=status)
         db.exec_driver_sql.return_value.scalar_one.side_effect = lambda: task["status"]
         runtime = Runtime(Settings(_env_file=None), store, None, None, task, Event(), model)
-        runtime.consume = Mock()
+        runtime.consume = Mock(return_value=1)
         try:
             await runtime.run()
             assert task["status"] == "waiting_input" and model.calls == len(replies) + 1
